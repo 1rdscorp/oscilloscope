@@ -1,0 +1,54 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "scopestudio"
+dynamic = ["version"]
+description = "A full-featured oscilloscope application for the Hantek 6022BE USB scope"
+readme = "README.md"
+requires-python = ">=3.12"
+license = "GPL-3.0-or-later"
+license-files = ["LICENSE"]
+dependencies = [
+    "numpy>=2.0",
+    "scipy>=1.14",
+    "libusb1>=3.1",
+    "PySide6-Essentials>=6.7",
+    "pyqtgraph>=0.13.7",
+    "reportlab>=4.2",
+    "sounddevice>=0.5",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8", "pytest-qt>=4.4", "pytest-xdist>=3.6", "ruff>=0.8", "pyinstaller>=6.11"]
+
+[project.scripts]
+scopestudio-cli = "scopestudio.cli:main"
+
+[project.gui-scripts]
+scopestudio = "scopestudio.__main__:main"
+
+[tool.setuptools.dynamic]
+version = { attr = "scopestudio.__version__" }
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+scopestudio = ["device/firmware/*", "ui/resources/*", "ui/resources/**/*"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
+addopts = "-q"
+qt_api = "pyside6"
+
+[tool.ruff]
+line-length = 110
+target-version = "py312"
+src = ["src", "tests"]
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "UP", "NPY", "RUF"]
+ignore = ["RUF001", "RUF002", "RUF003", "RUF012", "B008", "E501"]

@@ -149,10 +149,10 @@ class ChannelSettings:
     unit_offset: float = 0.0  # transducer offset in ``unit``
     invert: bool = False
     filter: FilterSettings = field(default_factory=FilterSettings)
-    deskew_s: float = 0.0
+    deskew_s: float = 0.0  # positive = draw later
     hw_range: int = 0  # 0 = automatic from volts_per_div, else gain code 1, 2, 5, 10
     color: str = ""  # "" = theme colour
-    user_offset_v: float = 0.0  # extra zero correction at the BNC in volts
+    user_offset_v: float = 0.0  # added to the reading, volts at the BNC
 
     @property
     def scale(self) -> float:
@@ -179,6 +179,8 @@ class SerialTriggerSettings:
     event: str = "data"
     value: int = -1
     mask: int = 0xFFFFFFFF
+    sources: dict[str, str] = field(default_factory=dict)  # decoder line -> channel; empty = automatic
+    thresholds: dict[str, float] = field(default_factory=dict)  # channel -> logic level; absent = automatic
 
 
 @dataclass
@@ -194,6 +196,8 @@ class TriggerSettings:
     position: float = 0.5  # trigger point on the record, 0 = left edge, 1 = right edge
     delay_s: float = 0.0  # additional delay between trigger event and t = 0
     holdoff_s: float = 0.0
+    #: "<", ">" and "=" use ``time_min`` only.  "No condition" for runt and pattern exit is "> 0".
+    #: A pattern entry ignores the condition.
     condition: TimeCondition = TimeCondition.GREATER
     time_min: float = 1e-6
     time_max: float = 1e-3
@@ -264,7 +268,7 @@ class MathSettings:
     enabled: bool = False
     expression: str = "CH1 + CH2"  # see dsp.math_channels
     label: str = ""
-    unit: str = "V"
+    unit: str = ""  # "" = worked out from the expression
     units_per_div: float = 1.0
     position_div: float = 0.0
     color: str = ""
@@ -293,6 +297,7 @@ class SpectrumSettings:
     enabled: bool = False
     sources: list[str] = field(default_factory=lambda: ["CH1"])
     window: str = "hann"
+    remove_dc: bool = True
     units: str = "dBV"  # dBV | dBu | dBm | dBc | Vrms | Vpk | dBV/rtHz | V/rtHz
     average: str = "off"  # off | rms | peak_hold | exponential
     average_count: int = 8
@@ -313,9 +318,73 @@ class DeviceSettings:
     has_ac_mod: bool = False  # the AC/DC hardware modification is fitted
     stream_mode: str = "auto"  # auto | continuous | burst
     allow_experimental_rates: bool = False  # 48 MS/s
-    iso_transfers: bool = False
     transfer_size: int = 0  # bytes per USB transfer, 0 = automatic
     transfer_count: int = 0  # queued USB transfers, 0 = automatic
+
+
+@dataclass
+class AnalysisSettings:
+    gate: str = "screen"  # measurements look at: screen | zoom | cursors | record
+    threshold_low: float = 0.1  # fractions of (top - base) for rise time, width, period
+    threshold_mid: float = 0.5
+    threshold_high: float = 0.9
+    statistics: bool = True
+
+
+@dataclass
+class MaskSettings:
+    enabled: bool = False
+    source: str = "CH1"
+    x_div: float = 0.2  # tolerance of an automatic mask
+    y_div: float = 0.4
+    stop_on_fail: bool = False
+    beep_on_fail: bool = False
+    save_on_fail: bool = False
+
+
+@dataclass
+class XySettings:
+    x: str = "CH1"
+    y: str = "CH2"
+
+
+@dataclass
+class PowerSettings:
+    voltage: str = "CH1"
+    current: str = "CH2"
+    frequency_hz: float = 0.0  # 0 = automatic; set it for PWM-driven loads
+    iec_class: str = "A"
+    rated_power_w: float = 0.0
+    on_resistance_ohm: float = 0.0  # conduction loss of a switch from its R_DS(on)
+
+
+@dataclass
+class JitterSettings:
+    source: str = "CH1"
+    kind: str = "tie"  # period | cycle | half | tie | eye
+    unit_interval_s: float = 0.0  # 0 = recovered from the edges
+
+
+@dataclass
+class BodeSettings:
+    reference: str = "CH1"
+    output: str = "CH2"
+    start_hz: float = 20.0
+    stop_hz: float = 20_000.0
+    points: int = 60
+    logarithmic: bool = True
+    amplitude: float = 0.5  # of the sound card's full scale
+    sound_device: str = ""  # "" = system default
+    external_source: bool = False  # the user's generator supplies the signal
+
+
+@dataclass
+class ReferenceSettings:
+    visible: bool = True
+    units_per_div: float = 0.0  # 0 = as recorded
+    position_div: float = 0.0
+    time_offset_s: float = 0.0
+    label: str = ""
 
 
 @dataclass
@@ -331,7 +400,16 @@ class ScopeSettings:
     cursors: CursorSettings = field(default_factory=CursorSettings)
     spectrum: SpectrumSettings = field(default_factory=SpectrumSettings)
     device: DeviceSettings = field(default_factory=DeviceSettings)
+    analysis: AnalysisSettings = field(default_factory=AnalysisSettings)
+    mask: MaskSettings = field(default_factory=MaskSettings)
+    xy: XySettings = field(default_factory=XySettings)
+    power: PowerSettings = field(default_factory=PowerSettings)
+    jitter: JitterSettings = field(default_factory=JitterSettings)
+    bode: BodeSettings = field(default_factory=BodeSettings)
     math: list[MathSettings] = field(default_factory=lambda: [MathSettings() for _ in range(4)])
+    references: list[ReferenceSettings] = field(
+        default_factory=lambda: [ReferenceSettings() for _ in range(4)]
+    )
     measurements: list[MeasurementRequest] = field(default_factory=list)
     decoders: list[DecoderSettings] = field(default_factory=list)
 
@@ -470,7 +548,7 @@ def _coerce(tp: Any, value: Any, default: Any) -> Any:
             return int(value)
         if tp is str:
             return str(value)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return default
     return value
 
@@ -486,4 +564,13 @@ def from_dict(cls: type, data: dict[str, Any]) -> Any:
     for f in dataclasses.fields(cls):
         if isinstance(data, dict) and f.name in data:
             setattr(obj, f.name, _coerce(hints[f.name], data[f.name], getattr(obj, f.name)))
+    if isinstance(obj, ScopeSettings):
+        obj.math = _exactly_four(obj.math, MathSettings)
+        obj.references = _exactly_four(obj.references, ReferenceSettings)
     return obj
+
+
+def _exactly_four(items: list, cls: type) -> list:
+    return [item if isinstance(item, cls) else cls() for item in items[:4]] + [
+        cls() for _ in range(4 - len(items))
+    ]

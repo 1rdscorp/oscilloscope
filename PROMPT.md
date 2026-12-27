@@ -25,14 +25,14 @@ trigger. Never present a software workaround as a hardware capability.
 | USB IDs | `04B4:6022` before upload, `04B5:6022` after. The stock firmware uses the same second ID, so check `bcdDevice == 0x0210` |
 | Upload | Vendor request `0xA0`: hold CPU (`0xE600 <- 1`), write segments, release (`0xE600 <- 0`). Device leaves the bus for ~1.6 s |
 | Commands | `E0/E1` gain CH1/CH2 (1, 2, 5, 10) · `E2` rate code · `E3` 1 = start, 0 = stop · `E4` channels (1, 2) · `E5` AC/DC (modified units) · `E6` calibration output · `A2` EEPROM |
-| Trap 1 | **Every vendor request stops sampling.** Apply all pending settings, then send `E3 01` last |
+| Trap 1 | **Every vendor request (`A2`, `E0`–`E7`) stops sampling.** Apply all pending settings, then send `E3 01` last |
 | Trap 2 | **FIFO overflow is silent.** No flag, no counter. Compare received samples with elapsed time and tell the user |
-| Trap 3 | Discard the first 4096 bytes after each start. Submit the bulk reads *before* `E3 01`: the FIFO is only 2 KB |
+| Trap 3 | Discard the first 4096 bytes after each start. `E3 01` itself runs the stop routine, which commits stale FIFO bytes as a short packet: either submit the reads right *after* it, or send `E3 00`, submit, `E3 01`, discard 4096 + 2048 bytes and restart that count at a short packet. The FIFO is only 2 KB, so be quick |
 | Trap 4 | WinUSB serialises queued reads unless the `RAW_IO` pipe policy is set (libusb ≥ 1.0.30) |
 | Trap 5 | Rate code 164 is documented as 640 kS/s but produces 400 kS/s. Do not offer it |
 | Trap 6 | EEPROM bytes 0–7 are the USB boot record. Never write them |
 | Data | Bulk IN `0x86`. Two channels: `CH1 CH2 CH1 CH2 …`; one channel: CH1 only. CH2 alone is not possible |
-| Rates | 20 k … 24 MS/s gapless with one channel, up to 12 MS/s with two; 30 MS/s (1 ch) and 15 MS/s (2 ch) only in re-armed blocks; 48 MS/s is experimental |
+| Rates | 20 k … 24 MS/s with one channel and up to 12 MS/s with two are expected to stream without gaps (show the measured link quality, do not promise); 30 MS/s (1 ch) and 15 MS/s (2 ch) only in re-armed blocks; 48 MS/s is experimental |
 | Scaling | 24.75 / 49.5 / 126.25 / 250 counts per volt for gain 1 / 2 / 5 / 10; offset binary around 128; 0 and 255 mean clipped |
 | Calibration | EEPROM 8–23 offsets (< 30 MS/s), 24–39 offsets (≥ 30 MS/s), 40–55 gain, 56–71 and 72–87 fine offsets; `0x00`/`0xFF` = not set, validated byte by byte |
 | Cal output | `f = 2 MHz / floor(2 MHz / request)`, 32 Hz … 100 kHz; show the real value |
@@ -91,7 +91,7 @@ trigger. Never present a software workaround as a hardware capability.
 ### Measure — `MEA`
 - MEA-01 At least 50 automatic measurements with IEEE-181 definitions: voltage, time, area, count, two-channel delay and phase.
 - MEA-02 Statistics (current, mean, min, max, σ, count), trend graph, histogram; gating by screen, cursors or whole record.
-- MEA-03 Counter with better than 6 digits on clean signals, DVM view, totaliser.
+- MEA-03 Reciprocal counter with better than 6 digits of resolution on clean signals (accuracy is limited by the scope's crystal; user correction in ppm), DVM view, totaliser.
 - MEA-04 Limits with alarm; measurement log to CSV.
 
 ### Mathematics — `MTH`

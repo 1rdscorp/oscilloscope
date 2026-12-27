@@ -48,7 +48,9 @@ class Annotation:
     text: str  # shown when there is room, e.g. "Address: 0x50 W"
     short: str = ""  # shown when there is little room, e.g. "50W"
     value: int | None = None
-    row: str = "data"  # annotations of one row do not overlap: bits | data | frame | warning
+    #: bits | data | frame | warning; annotations of one row do not overlap.  A decoder with a second
+    #: data line adds its key, e.g. "data/rx".
+    row: str = "data"
     error: bool = False
     detail: dict[str, Any] = field(default_factory=dict)
 

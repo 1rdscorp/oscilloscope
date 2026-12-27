@@ -1,0 +1,512 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+"""Instrument-style input widgets shared by all panels."""
+
+from __future__ import annotations
+
+import math
+from collections.abc import Callable, Sequence
+from typing import Any
+
+from PySide6.QtCore import QEvent, QPointF, QRectF, QSize, Qt, Signal
+from PySide6.QtGui import QColor, QKeyEvent, QMouseEvent, QPainter, QPen, QValidator, QWheelEvent
+from PySide6.QtWidgets import (
+    QAbstractSpinBox,
+    QButtonGroup,
+    QColorDialog,
+    QComboBox,
+    QFormLayout,
+    QHBoxLayout,
+    QLabel,
+    QSizePolicy,
+    QToolButton,
+    QVBoxLayout,
+    QWidget,
+)
+
+from scopestudio.core.units import format_compact, parse_si, step_125
+from scopestudio.ui import theme
+
+
+class Knob(QWidget):
+    """Endless rotary encoder.
+
+    Turn it with the wheel, by dragging up/down or with the arrow keys.  It reports steps, not a
+    value, because most scope settings move in 1-2-5 sequences.  Shift gives fine steps, a
+    double-click asks for the default value.
+    """
+
+    stepped = Signal(int, bool)  # steps, fine
+    reset = Signal()
+
+    PIXELS_PER_STEP = 9
+
+    def __init__(
+        self, tooltip: str = "", color: str = "", size: int = 46, parent: QWidget | None = None
+    ) -> None:
+        super().__init__(parent)
+        self._angle = -60.0
+        self._drag_y: float | None = None
+        self._wheel_rest = 0
+        self._color = color
+        self._size = size
+        self.setToolTip(tooltip)
+        self.setAccessibleName(tooltip)
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        self.setCursor(Qt.CursorShape.SizeVerCursor)
+        self.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
+
+    def set_color(self, color: str) -> None:
+        self._color = color
+        self.update()
+
+    def sizeHint(self) -> QSize:
+        return QSize(self._size, self._size)
+
+    def _step(self, steps: int, fine: bool) -> None:
+        if steps:
+            self._angle = (self._angle + steps * (4 if fine else 24)) % 360
+            self.update()
+            self.stepped.emit(steps, fine)
+
+    def wheelEvent(self, event: QWheelEvent) -> None:
+        self._wheel_rest += event.angleDelta().y() or event.angleDelta().x()
+        steps = int(self._wheel_rest / 120)
+        self._wheel_rest -= steps * 120
+        self._step(steps, bool(event.modifiers() & Qt.KeyboardModifier.ShiftModifier))
+        event.accept()
+
+    def mousePressEvent(self, event: QMouseEvent) -> None:
+        if event.button() == Qt.MouseButton.LeftButton:
+            self._drag_y = event.position().y()
+
+    def mouseMoveEvent(self, event: QMouseEvent) -> None:
+        if self._drag_y is None:
+            return
+        steps = int((self._drag_y - event.position().y()) / self.PIXELS_PER_STEP)
+        if steps:
+            self._drag_y -= steps * self.PIXELS_PER_STEP
+            self._step(steps, bool(event.modifiers() & Qt.KeyboardModifier.ShiftModifier))
+
+    def mouseReleaseEvent(self, event: QMouseEvent) -> None:
+        self._drag_y = None
+
+    def mouseDoubleClickEvent(self, event: QMouseEvent) -> None:
+        self._drag_y = None
+        self.reset.emit()
+
+    def keyPressEvent(self, event: QKeyEvent) -> None:
+        fine = bool(event.modifiers() & Qt.KeyboardModifier.ShiftModifier)
+        up = (Qt.Key.Key_Up, Qt.Key.Key_Right, Qt.Key.Key_Plus)
+        down = (Qt.Key.Key_Down, Qt.Key.Key_Left, Qt.Key.Key_Minus)
+        if event.key() in up:
+            self._step(1, fine)
+        elif event.key() in down:
+            self._step(-1, fine)
+        elif event.key() == Qt.Key.Key_Home:
+            self.reset.emit()
+        else:
+            super().keyPressEvent(event)
+
+    def paintEvent(self, event: QEvent) -> None:
+        t = theme.current()
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        side = min(self.width(), self.height())
+        center = QPointF(self.width() / 2, self.height() / 2)
+        radius = side / 2 - 3
+        enabled = self.isEnabled()
+        accent = QColor(self._color or t.accent)
+        if not enabled:
+            accent = QColor(t.border)
+        painter.setPen(QPen(accent, 2.5 if self.hasFocus() else 1.6))
+        painter.setBrush(QColor(t.raised if not self.underMouse() else t.hover))
+        painter.drawEllipse(center, radius, radius)
+        painter.setPen(QPen(QColor(t.border), 1))
+        for i in range(20):
+            a = math.radians(i * 18)
+            direction = QPointF(math.sin(a), -math.cos(a))
+            painter.drawLine(center + direction * (radius - 4), center + direction * (radius - 1.5))
+        a = math.radians(self._angle)
+        direction = QPointF(math.sin(a), -math.cos(a))
+        painter.setPen(QPen(accent, 3, Qt.PenStyle.SolidLine, Qt.PenCapStyle.RoundCap))
+        painter.drawLine(center + direction * (radius * 0.35), center + direction * (radius - 6))
+
+    def enterEvent(self, event: QEvent) -> None:
+        self.update()
+
+    def leaveEvent(self, event: QEvent) -> None:
+        self.update()
+
+
+class SiSpinBox(QAbstractSpinBox):
+    """Number field that understands SI prefixes ("2.5m", "10 kHz") and steps in 1-2-5 or linearly.
+
+    ``valueChanged`` is emitted only for changes made by the user; :meth:`setValue` is silent.
+    """
+
+    valueChanged = Signal(float)
+
+    def __init__(
+        self,
+        unit: str = "",
+        minimum: float = -math.inf,
+        maximum: float = math.inf,
+        *,
+        step: float = 0.0,
+        sequence: Sequence[float] | None = None,
+        special: dict[float, str] | None = None,
+        digits: int = 5,
+        parent: QWidget | None = None,
+    ) -> None:
+        super().__init__(parent)
+        self._unit, self._min, self._max = unit, minimum, maximum
+        self._linear_step = step
+        self._sequence = tuple(sequence) if sequence else None
+        self._special = special or {}
+        self._digits = digits
+        self._value = 0.0
+        self.setKeyboardTracking(False)
+        self.setCorrectionMode(QAbstractSpinBox.CorrectionMode.CorrectToPreviousValue)
+        self.editingFinished.connect(self._commit)
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        self._show()
+
+    def sizeHint(self) -> QSize:
+        metrics = self.fontMetrics()
+        return QSize(metrics.horizontalAdvance("-000.00 mV/div") + 28, super().sizeHint().height())
+
+    minimumSizeHint = sizeHint
+
+    def value(self) -> float:
+        return self._value
+
+    def setValue(self, value: float) -> None:
+        self._value = float(value)
+        if not (self.lineEdit().hasFocus() and self.lineEdit().isModified()):
+            self._show()
+
+    def setUnit(self, unit: str) -> None:
+        self._unit = unit
+        self._show()
+
+    def setRange(self, minimum: float, maximum: float) -> None:
+        self._min, self._max = minimum, maximum
+
+    def setSequence(self, sequence: Sequence[float] | None) -> None:
+        self._sequence = tuple(sequence) if sequence else None
+
+    def _format(self, value: float) -> str:
+        for key, text in self._special.items():
+            if math.isclose(value, key, rel_tol=1e-9, abs_tol=1e-15):
+                return text
+        return format_compact(float(f"{value:.{self._digits}g}"), self._unit)
+
+    def _show(self) -> None:
+        self.lineEdit().setText(self._format(self._value))
+        self.lineEdit().setModified(False)
+        self._mark(True)
+
+    def _mark(self, valid: bool) -> None:
+        if self.property("invalid") != (not valid):
+            self.setProperty("invalid", not valid)
+            self.style().unpolish(self)
+            self.style().polish(self)
+
+    def _parse(self, text: str) -> float:
+        for key, special in self._special.items():
+            if text.strip().lower() == special.lower():
+                return key
+        return parse_si(text, self._unit)
+
+    def _commit(self) -> None:
+        if not self.lineEdit().isModified():
+            return
+        try:
+            value = self._parse(self.lineEdit().text())
+        except ValueError:
+            self._show()
+            return
+        self._user_value(value)
+
+    def _user_value(self, value: float) -> None:
+        value = min(self._max, max(self._min, value))
+        changed = value != self._value
+        self._value = value
+        self._show()
+        if changed:
+            self.valueChanged.emit(value)
+
+    def validate(self, text: str, position: int) -> tuple[QValidator.State, str, int]:
+        try:
+            self._parse(text)
+            self._mark(True)
+            return QValidator.State.Acceptable, text, position
+        except ValueError:
+            self._mark(not self.lineEdit().isModified())
+            return QValidator.State.Intermediate, text, position
+
+    def stepEnabled(self) -> QAbstractSpinBox.StepEnabledFlag:
+        flags = QAbstractSpinBox.StepEnabledFlag
+        return flags.StepUpEnabled | flags.StepDownEnabled
+
+    def stepBy(self, steps: int) -> None:
+        value = self._value
+        if self._sequence:
+            new = step_125(value, steps, self._sequence) if value > 0 else self._sequence[0]
+        elif self._linear_step:
+            new = round(value / self._linear_step + steps) * self._linear_step
+        elif value == 0:
+            new = 0.001 * (1 if steps > 0 else -1) if self._min < 0 or steps > 0 else 0.0
+        else:
+            # One unit of the second significant digit.
+            unit = 10 ** (math.floor(math.log10(abs(value))) - 1)
+            new = round(value / unit + steps) * unit
+        self._user_value(new)
+
+    def wheelEvent(self, event: QWheelEvent) -> None:
+        # Scrolling a panel must not change values by accident.
+        if self.hasFocus():
+            super().wheelEvent(event)
+        else:
+            event.ignore()
+
+
+class ComboBox(QComboBox):
+    """Combo box with typed data that ignores the wheel unless it has the focus."""
+
+    picked = Signal(object)  # data of the item the user chose
+
+    def __init__(self, items: Sequence[tuple[Any, str]] = (), parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+        self.set_items(items)
+        self.activated.connect(lambda index: self.picked.emit(self.itemData(index)))
+
+    def set_items(self, items: Sequence[tuple[Any, str]]) -> None:
+        current = self.currentData()
+        self.blockSignals(True)
+        self.clear()
+        for data, text in items:
+            self.addItem(text, data)
+        self.blockSignals(False)
+        self.set_data(current)
+
+    def set_data(self, data: Any) -> None:
+        """Select the item with this data without emitting ``picked``."""
+        for index in range(self.count()):
+            if self.itemData(index) == data:
+                self.setCurrentIndex(index)
+                return
+
+    def wheelEvent(self, event: QWheelEvent) -> None:
+        if self.hasFocus():
+            super().wheelEvent(event)
+        else:
+            event.ignore()
+
+
+class Segmented(QWidget):
+    """A row of mutually exclusive buttons for two to five choices."""
+
+    picked = Signal(object)
+
+    def __init__(self, items: Sequence[tuple[Any, str]], parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        layout = QHBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(2)
+        self._group = QButtonGroup(self)
+        self._data = [data for data, _ in items]
+        for index, (_, text) in enumerate(items):
+            button = QToolButton()
+            button.setText(text)
+            button.setCheckable(True)
+            button.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
+            self._group.addButton(button, index)
+            layout.addWidget(button)
+        self._group.idClicked.connect(lambda index: self.picked.emit(self._data[index]))
+
+    def button(self, data: Any) -> QToolButton:
+        return self._group.button(self._data.index(data))
+
+    def set_data(self, data: Any) -> None:
+        if data in self._data:
+            self._group.button(self._data.index(data)).setChecked(True)
+
+
+class ColorButton(QToolButton):
+    picked = Signal(str)
+
+    def __init__(self, parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._color = "#808080"
+        self.setToolTip("Choose a colour")
+        self.clicked.connect(self._choose)
+
+    def set_color(self, color: str) -> None:
+        self._color = color
+        self.setStyleSheet(f"background: {color}; min-width: 26px;")
+
+    def _choose(self) -> None:
+        color = QColorDialog.getColor(QColor(self._color), self, "Trace colour")
+        if color.isValid():
+            self.set_color(color.name())
+            self.picked.emit(color.name())
+
+
+class Section(QWidget):
+    """Collapsible panel with a coloured title bar and an optional on/off switch."""
+
+    toggled = Signal(bool)  # the on/off switch
+    collapsed = Signal(bool)
+
+    def __init__(
+        self, title: str, color: str = "", *, checkable: bool = False, parent: QWidget | None = None
+    ) -> None:
+        super().__init__(parent)
+        self._color = color
+        self.header = QWidget()
+        self.header.setCursor(Qt.CursorShape.PointingHandCursor)
+        self.header.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Fixed)
+        self.header.installEventFilter(self)
+        row = QHBoxLayout(self.header)
+        row.setContentsMargins(8, 5, 6, 5)
+        self._arrow = QLabel("▾")
+        self.title = QLabel(title)
+        self.summary = QLabel()
+        self.summary.setProperty("role", "dim")
+        row.addWidget(self._arrow)
+        row.addWidget(self.title)
+        row.addWidget(self.summary, 1, Qt.AlignmentFlag.AlignRight)
+        self.switch: QToolButton | None = None
+        if checkable:
+            self.switch = QToolButton()
+            self.switch.setCheckable(True)
+            self.switch.setText("Off")
+            self.switch.setAccessibleName(f"{title} on/off")
+            self.switch.setMinimumWidth(38)
+            self.switch.toggled.connect(lambda on: self.switch.setText("On" if on else "Off"))
+            self.switch.clicked.connect(self.toggled)
+            row.addWidget(self.switch)
+        self.body = QWidget()
+        self.form = QFormLayout(self.body)
+        self.form.setContentsMargins(10, 6, 10, 10)
+        self.form.setHorizontalSpacing(10)
+        self.form.setVerticalSpacing(6)
+        self.form.setLabelAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter)
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 6)
+        layout.setSpacing(0)
+        layout.addWidget(self.header)
+        layout.addWidget(self.body)
+        layout.addStretch(1)
+        theme.notifier.changed.connect(self._restyle)
+        self._restyle(theme.current())
+
+    def _restyle(self, t: theme.Theme) -> None:
+        color = self._color or t.accent
+        self.header.setObjectName("sectionHeader")
+        self.header.setStyleSheet(
+            f"#sectionHeader {{ background: {t.raised}; border-left: 4px solid {color}; }}"
+        )
+        self.title.setStyleSheet(f"color: {self._color or t.text}; font-weight: 600;")
+
+    def set_color(self, color: str) -> None:
+        self._color = color
+        self._restyle(theme.current())
+
+    def add(self, label: str, widget: QWidget) -> QWidget:
+        """Add a labelled row and return the widget."""
+        caption = QLabel(label)
+        caption.setBuddy(widget)
+        caption.setSizePolicy(QSizePolicy.Policy.Preferred, QSizePolicy.Policy.Expanding)
+        self.form.addRow(caption, widget)
+        if label and not widget.accessibleName():
+            widget.setAccessibleName(label)
+        return widget
+
+    def add_wide(self, widget: QWidget) -> QWidget:
+        self.form.addRow(widget)
+        return widget
+
+    def set_row_visible(self, widget: QWidget, visible: bool) -> None:
+        self.form.setRowVisible(widget, visible)
+
+    def set_on(self, on: bool) -> None:
+        if self.switch is not None:
+            self.switch.setChecked(on)
+
+    def is_collapsed(self) -> bool:
+        return self.body.isHidden()
+
+    def set_collapsed(self, collapsed: bool) -> None:
+        self.body.setHidden(collapsed)
+        self._arrow.setText("▸" if collapsed else "▾")
+        self.collapsed.emit(collapsed)
+
+    def eventFilter(self, watched: Any, event: QEvent) -> bool:
+        if watched is self.header and event.type() == QEvent.Type.MouseButtonRelease:
+            self.set_collapsed(not self.is_collapsed())
+            return True
+        return super().eventFilter(watched, event)
+
+
+class KnobField(QWidget):
+    """Knob plus number field for one setting; the usual control for V/div, s/div, level, ..."""
+
+    valueChanged = Signal(float)
+
+    def __init__(
+        self, field: SiSpinBox, tooltip: str, color: str = "", default: float | None = None,
+        fine: Callable[[float, int], float] | None = None, parent: QWidget | None = None,
+    ) -> None:  # fmt: skip
+        super().__init__(parent)
+        self.field = field
+        self._fine = fine
+        self.knob = Knob(tooltip, color)
+        field.setToolTip(tooltip)
+        layout = QHBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.addWidget(self.knob)
+        layout.addWidget(field, 1)
+        self.knob.stepped.connect(self._turned)
+        if default is not None:
+            self.knob.reset.connect(lambda: field._user_value(default))
+        field.valueChanged.connect(self.valueChanged)
+
+    def _turned(self, steps: int, fine: bool) -> None:
+        if fine and self._fine is not None:
+            self.field._user_value(self._fine(self.field.value(), steps))
+        else:
+            self.field.stepBy(steps)
+
+    def value(self) -> float:
+        return self.field.value()
+
+    def setValue(self, value: float) -> None:
+        self.field.setValue(value)
+
+
+class Lamp(QWidget):
+    """Small status light."""
+
+    def __init__(self, tooltip: str = "", parent: QWidget | None = None) -> None:
+        super().__init__(parent)
+        self._color = QColor("#666666")
+        self.setToolTip(tooltip)
+        self.setFixedSize(14, 14)
+
+    def set_color(self, color: str) -> None:
+        self._color = QColor(color)
+        self.update()
+
+    def paintEvent(self, event: QEvent) -> None:
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        painter.setPen(Qt.PenStyle.NoPen)
+        glow = QColor(self._color)
+        glow.setAlpha(70)
+        painter.setBrush(glow)
+        painter.drawEllipse(QRectF(0, 0, 14, 14))
+        painter.setBrush(self._color)
+        painter.drawEllipse(QRectF(3, 3, 8, 8))

@@ -9,6 +9,8 @@ from dataclasses import dataclass, field
 
 import numpy as np
 
+from scopestudio.core.types import DeviceSettings
+
 #: Gain codes understood by the front end -> nominal full scale (+-V at the BNC).
 RANGES: dict[int, float] = {1: 5.0, 2: 2.5, 5: 1.0, 10: 0.5}
 
@@ -121,7 +123,7 @@ class ScopeDevice(abc.ABC):
     """
 
     info: DeviceInfo
-    capabilities: Capabilities
+    capabilities: Capabilities  # this and the calibration are valid after open()
     calibration: Calibration
 
     @abc.abstractmethod
@@ -131,6 +133,9 @@ class ScopeDevice(abc.ABC):
     @abc.abstractmethod
     def close(self) -> None:
         """Stop streaming and release everything.  Safe to call twice."""
+
+    def apply_settings(self, settings: DeviceSettings) -> None:  # noqa: B027 - optional hook
+        """Take over driver options (AC modification, transfer sizes).  Call before ``configure``."""
 
     @abc.abstractmethod
     def configure(self, config: DeviceConfig) -> DeviceConfig:
@@ -153,6 +158,7 @@ class ScopeDevice(abc.ABC):
         """Received / nominal sample rate over the last seconds (1.0 = nothing lost), 0 = unknown.
 
         The hardware does not report FIFO overflow, so this ratio is the only loss indicator.
+        It stays unknown for short blocks in burst mode.
         """
         return 0.0
 

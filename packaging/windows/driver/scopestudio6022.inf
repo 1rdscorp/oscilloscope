@@ -2,6 +2,8 @@
 ; Binds Microsoft's in-box WinUSB driver to the Hantek 6022 family.
 ; Each scope has two identities: before and after the firmware upload.
 ; No third-party binary is installed; winusb.sys is part of Windows.
+; scope-driver.ps1 rewrites DriverVer with the date of installation, so that this package
+; outranks an older vendor package.  Encoding: ASCII.
 
 [Version]
 Signature   = "$Windows NT$"

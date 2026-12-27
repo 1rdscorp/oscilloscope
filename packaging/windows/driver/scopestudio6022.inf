@@ -1,0 +1,54 @@
+; SPDX-License-Identifier: GPL-3.0-or-later
+; Binds Microsoft's in-box WinUSB driver to the Hantek 6022 family.
+; Each scope has two identities: before and after the firmware upload.
+; No third-party binary is installed; winusb.sys is part of Windows.
+
+[Version]
+Signature   = "$Windows NT$"
+Class       = USBDevice
+ClassGuid   = {88BAE032-5A81-49F0-BC3D-A4FF138216D6}
+Provider    = %Provider%
+CatalogFile = scopestudio6022.cat
+DriverVer   = 12/27/2026,1.0.0.0
+PnpLockdown = 1
+
+[Manufacturer]
+%Provider% = Scopes,NTamd64,NTarm64
+
+[Scopes.NTamd64]
+%BE.Loader%  = ScopeInstall, USB\VID_04B4&PID_6022
+%BE.Ready%   = ScopeInstall, USB\VID_04B5&PID_6022
+%BL.Loader%  = ScopeInstall, USB\VID_04B4&PID_602A
+%BL.Ready%   = ScopeInstall, USB\VID_04B5&PID_602A
+%DSO.Loader% = ScopeInstall, USB\VID_04B4&PID_2020
+
+[Scopes.NTarm64]
+%BE.Loader%  = ScopeInstall, USB\VID_04B4&PID_6022
+%BE.Ready%   = ScopeInstall, USB\VID_04B5&PID_6022
+%BL.Loader%  = ScopeInstall, USB\VID_04B4&PID_602A
+%BL.Ready%   = ScopeInstall, USB\VID_04B5&PID_602A
+%DSO.Loader% = ScopeInstall, USB\VID_04B4&PID_2020
+
+[ScopeInstall]
+Include = winusb.inf
+Needs   = WINUSB.NT
+
+[ScopeInstall.Services]
+Include = winusb.inf
+Needs   = WINUSB.NT.Services
+
+[ScopeInstall.HW]
+Include = winusb.inf
+Needs   = WINUSB.NT.HW
+AddReg  = ScopeRegistry
+
+[ScopeRegistry]
+HKR,,DeviceInterfaceGUIDs,0x00010000,"{6B7C2E6A-6022-4F0E-9C5B-5C0D6E9A6022}"
+
+[Strings]
+Provider   = "Scope Studio 6022"
+BE.Loader  = "Hantek 6022BE oscilloscope (waiting for firmware)"
+BE.Ready   = "Hantek 6022BE oscilloscope"
+BL.Loader  = "Hantek 6022BL oscilloscope (waiting for firmware)"
+BL.Ready   = "Hantek 6022BL oscilloscope"
+DSO.Loader = "Voltcraft DSO-2020 oscilloscope (waiting for firmware)"

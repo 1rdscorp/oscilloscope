@@ -536,6 +536,8 @@ class Instrument:
             self.reset_statistics()
         elif gate_moved and (self.running or self._settings.analysis.gate != "screen"):
             self.reset_statistics()  # its values belong to another part of the waveform
+        if any(path.startswith("spectrum.average") for path in paths):
+            self._restart_averages = True  # also if it was off for less time than a slow spectrum takes
         if prefixes & {"*", "device"}:
             self._apply_device_settings(paths)
         self.engine.update_settings(self._settings)

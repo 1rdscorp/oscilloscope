@@ -759,7 +759,12 @@ def test_peak_hold_forgets_another_scale(scope):
     before = scope.last.frame.seq
     scope.update("spectrum.average", "peak_hold")
     assert wait_until(lambda: scope.last.settings is scope.settings)
-    assert scope.last.spectra["CH1"].averages <= scope.last.frame.seq - before + 1, "it starts anew"
+
+    def anew():  # a long spectrum comes later than the rest of its result
+        last = scope.last
+        return "CH1" in last.spectra and last.spectra["CH1"].averages <= last.frame.seq - before + 1
+
+    assert wait_until(anew)
 
 
 # --------------------------------------------------------------------------------------

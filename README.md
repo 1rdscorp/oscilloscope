@@ -10,7 +10,8 @@ It is free software (GPL-3.0-or-later). No scope at hand? The [demo mode](#demo-
 signals. The program was built from the specification in [PROMPT.md](PROMPT.md), which you can use to rebuild or extend it.
 
 > **Status.** The program was developed without access to a physical scope. The driver is tested against the source code
-> of the firmware and two independent software models of the chip, but not on real hardware.
+> of the firmware and two independent software models of the chip, but not on real hardware. The installer is tested on
+> Windows Server, not on Windows 10 or 11.
 > See [What has not been verified](#what-has-not-been-verified). Reports from real scopes are welcome.
 
 **Contents:** [Features](#features) · [Install](#install) · [First measurement](#first-measurement-in-five-minutes) ·
@@ -36,7 +37,7 @@ signals. The program was built from the specification in [PROMPT.md](PROMPT.md),
 **Measurement and analysis**
 
 * 79 automatic measurements with statistics, trend and histogram; reciprocal counter, voltmeter, totaliser
-* Four math channels with 58 functions; everything works on math traces too
+* Four math channels with 59 functions; everything works on math traces too
 * Spectrum with 14 windows, peak table, THD, SNR, ENOB; spectrogram
 * Mask test, power analysis with harmonics, jitter and eye diagram, frequency response with the sound card, I-V curves
 
@@ -83,12 +84,16 @@ USB ID `04B4:6022` and, after the firmware was loaded, once for `04B5:6022`. The
 [manual](docs/MANUAL.md#assigning-the-driver-by-hand) has the steps.
 
 **Portable version.** Unpack `ScopeStudio6022-<version>-portable.zip` anywhere and start `ScopeStudio6022.exe`. All settings
-stay in this folder. The driver still has to be set up once per PC, from the Help menu.
+stay in this folder, if it can be written. The driver still has to be set up once per PC, from the Help menu.
+
+**Windows for ARM** accepts only drivers that Microsoft has signed, so the driver step does not work there. Assign WinUSB with
+the Device Manager. Nobody has tried the program on such a PC.
 
 ### Demo mode
 
 Choose *Demo mode* in the welcome window or in the Tools menu, or start the program with `--demo`. *Tools > Demo signals*
-has 46 examples, from a noisy sine to a CAN bus, each with matching settings.
+has 46 examples, from a noisy sine to a CAN bus, each with matching settings. Your own settings are put aside and come back
+when you connect the scope.
 
 ## First measurement in five minutes
 
@@ -126,14 +131,22 @@ No software can change these:
 
 What this program does **not** do: other scopes than those below, logic analyser mode of the 6022BL, more than two
 channels or several scopes at once, a signal generator output (apart from the test terminal and the sound card),
-other systems than Windows as a finished package. From source it also starts on Linux.
+other systems than Windows as a finished package. From source it also starts on Linux. The manual lists
+[further limits](docs/MANUAL.md#limits-of-the-program).
 
 ## What has not been verified
 
+**Tested automatically** on virtual machines with Windows Server 2022 and Windows Server 2025 (build 26100, the same
+generation as Windows 11 24H2): installation, installation and removal of the driver package, self-test of the installed
+program with the demo device, and its removal. On Windows Server 2022 also that Windows assigns WinUSB to all USB IDs, with
+stand-in devices that have only the ID.
+
+**Not verified:**
+
+* Anything with a physical scope: connection, firmware upload, accuracy of voltage and time
 * Gap-free streaming at 24 MB/s on real Windows PCs, over hours
-* Accuracy of voltage and time on a real scope
-* The first driver installation on many different PCs. The setup, the driver package and its removal are tested
-  automatically on Windows machines without a scope
+* Windows 10 and Windows 11 as they are installed on PCs, and Windows for ARM
+* The first driver installation on many different PCs
 * Behaviour with bad cables, hubs and unusual USB controllers
 
 **How you can check it:** *Tools > Connect or change scope > Details* shows USB speed, RAW_IO, link quality and the number of

@@ -210,7 +210,7 @@ formula above. `time = xorigin + (index - xreference) * xincrement`.
 | `:WAVeform:FORMat ASCii\|BYTE\|WORD\|REAL`<br>`:WAVeform:FORMat?` | `ASC\|BYTE\|WORD\|REAL` | Numbers as text, unsigned 8-bit or 16-bit codes, or 32-bit floating point. |
 | `:WAVeform:BORDer LSBFirst\|MSBFirst`<br>`:WAVeform:BORDer?` | `LSBF\|MSBF` | Byte order of WORD and REAL. PCs and PyVISA want LSBFirst, the default. |
 | `:WAVeform:TYPE NORMal\|MINimum\|MAXimum`<br>`:WAVeform:TYPE?` | `NORM\|MIN\|MAX` | Samples, or the lower or upper envelope of peak detect and envelope mode. |
-| `:WAVeform:RANGe SCReen\|RECord`<br>`:WAVeform:RANGe?` | `SCR\|REC` | What the screen shows, or the whole record. After a stop that is everything in the memory, up to 4 million samples before and after the trigger. |
+| `:WAVeform:RANGe SCReen\|RECord`<br>`:WAVeform:RANGe?` | `SCR\|REC` | What the screen shows, or the whole record. After a stop that is everything in the memory, up to 4 million samples, or the whole record if a longer one is chosen. |
 | `:WAVeform:STARt <n>`<br>`:WAVeform:STARt?` | `<n>` | First sample of the range, counted from 1. Range: 1 to 1000000000. |
 | `:WAVeform:STOP <n>\|MAXimum`<br>`:WAVeform:STOP?` | `<n>` | Last sample; 0 = MAX = end of the range. Range: 1 to 1000000000. |
 | `:WAVeform:POINts <n>\|MAXimum`<br>`:WAVeform:POINts?` | `<n>` | Send at most this many points by leaving out samples; 0 = MAX = all. Range: 1 to 1000000000. |

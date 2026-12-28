@@ -159,6 +159,7 @@ jobs:
             if (-not (Get-ChildItem "$env:APPDIR\licenses\$folder" -File -Recurse)) { throw "no licence text for $folder" }
           }
       - name: Self-test of the installed program
+        timeout-minutes: 4
         shell: pwsh
         run: |
           $p = Start-Process "$env:APPDIR\ScopeStudio6022.exe" -ArgumentList '--self-test',"$PWD\self-test.json" -Wait -PassThru
@@ -203,6 +204,7 @@ jobs:
             setupapi.dev.log
             self-test.json
             self-test*.png
+            self-test-hang.txt
           if-no-files-found: ignore
 
   release:

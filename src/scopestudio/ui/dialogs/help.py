@@ -15,7 +15,7 @@ from pathlib import Path
 from typing import Any, ClassVar
 
 import shiboken6
-from PySide6.QtCore import QPointF, QRectF, QSize, Qt, QUrl
+from PySide6.QtCore import QPoint, QPointF, QRectF, QSize, Qt, QUrl
 from PySide6.QtGui import (
     QBrush,
     QColor,
@@ -476,6 +476,49 @@ Never connect the scope to mains voltage. Its ground clip is connected to the gr
 """
 
 
+class _ManualText(QTextBrowser):
+    """Text that keeps its place when it is wrapped anew, because the window or the font changed."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._place: tuple[int, int] | None = None  # see place(); None after the user has scrolled
+        self._wrapping = False
+        self.verticalScrollBar().valueChanged.connect(self._scrolled)
+
+    def place(self) -> tuple[int, int]:
+        """The character at the top edge, and how many pixels its line begins below that edge."""
+        if self._place is None:
+            if self.verticalScrollBar().value() == 0:
+                self._place = 0, 0
+            else:
+                cursor = self.cursorForPosition(QPoint(0, 0))
+                self._place = cursor.position(), self.cursorRect(cursor).top()
+        return self._place
+
+    def go_to_place(self, place: tuple[int, int]) -> None:
+        bar = self.verticalScrollBar()
+        if place == (0, 0):
+            bar.setValue(0)
+            return
+        cursor = QTextCursor(self.document())
+        cursor.setPosition(min(place[0], max(self.document().characterCount() - 1, 0)))
+        bar.setValue(bar.value() + self.cursorRect(cursor).top() - place[1])
+
+    def resizeEvent(self, event: QResizeEvent) -> None:
+        # The place is kept over many steps of a drag: read anew at each, it would drift by lines.
+        place = self.place()
+        self._wrapping = True
+        try:
+            super().resizeEvent(event)
+            self.go_to_place(place)
+        finally:
+            self._wrapping = False
+
+    def _scrolled(self) -> None:
+        if not self._wrapping:
+            self._place = None
+
+
 class HelpWindow(QDialog):
     """The manual with table of contents and search, and a page with the keyboard shortcuts."""
 
@@ -513,8 +556,8 @@ class HelpWindow(QDialog):
 
     # -- construction ------------------------------------------------------------------
 
-    def _make_browser(self) -> QTextBrowser:
-        browser = QTextBrowser()
+    def _make_browser(self) -> _ManualText:
+        browser = _ManualText()
         browser.setAccessibleName("Manual text")
         browser.setOpenLinks(False)
         browser.setFrameShape(QFrame.Shape.NoFrame)
@@ -577,7 +620,7 @@ class HelpWindow(QDialog):
         self._show_text(text)
 
     def _show_text(self, text: str) -> None:
-        position = self.browser.verticalScrollBar().value()
+        place = self.browser.place()
         headings = show_markdown(self.browser, text)
         single_title = sum(level == 1 for level, _, _ in headings) == 1
         self._anchors = {}
@@ -601,7 +644,7 @@ class HelpWindow(QDialog):
             item.setSizeHint(0, QSize(0, self.contents.fontMetrics().height() + _GRID))
             parents.append((level, item))
         self.contents.blockSignals(False)
-        self.browser.verticalScrollBar().setValue(position)
+        self.browser.go_to_place(place)
         self._search(self.search.text())
 
     def open_at(self, anchor: str = "") -> None:

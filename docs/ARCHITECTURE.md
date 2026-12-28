@@ -39,6 +39,8 @@ at the top of every module. The specification is [PROMPT.md](../PROMPT.md), the 
 
 * `ScopeSettings` is a tree of dataclasses with everything the user can set. It round-trips through JSON (`to_dict`,
   `from_dict`). Unknown keys are ignored, missing or wrong values become defaults, so old and damaged files load.
+* `LIMITS` and `CHOICES` say which values a setting may have. `from_dict` and `Instrument.update` apply them: numbers are
+  moved to the nearest limit; an unknown word becomes the default in a file and is an error in an update.
 * Settings are addressed by dotted paths: `ch1.volts_per_div`, `trigger.level`, `math.0.expression`.
 * `Trace` is one waveform in channel units with `dt`, `t0`, an optional envelope (`y_min`, `y_max`), the size of an ADC step
   (`lsb`) and clip flags.
@@ -72,8 +74,9 @@ GUI thread                queued Qt signal, draws the newest result
   replaced, never queued without limit.
 * The GUI thread never touches USB and never runs signal processing. Slow work goes through `AppState.run_in_background`.
 * Callbacks of the engine run in order on the engine thread, without a lock held. They may call any method of the engine.
-* After a stop, the frozen raw record is processed again whenever a setting changes (`reprocess`). Only input range, sample
-  rate and number of channels need new samples.
+* After a stop, and while the scope waits for a trigger, the raw record on display is processed again whenever a setting
+  changes (`reprocess`). Older records and files are rescaled from their traces. Only input range, sample rate and number of
+  channels need new samples.
 
 ## Packages
 
@@ -94,7 +97,8 @@ GUI thread                queued Qt signal, draws the newest result
 
 A `ScopeDevice` is configured with `configure(DeviceConfig)`, started with `start(on_data, on_error)`, and delivers
 blocks of `uint8` samples of shape (n, channels) on its own thread. A block with `discontinuity=True` does not follow the
-one before it. The engine owns the device while it is set; others use `engine.call_device(function)`.
+one before it. `connected` tells whether an idle device is still there; the engine asks once a second. The engine owns the
+device while it is set; others use `engine.call_device(function)`.
 
 ### `trigger/`
 
@@ -112,6 +116,7 @@ annotations, so trigger and display always agree.
 | `processing.py` | ADC codes to traces, reduction, average, envelope, equivalent time |
 | `engine.py` | `AcquisitionEngine`: `run`, `stop`, `single`, `force_trigger`, `reprocess`, `add_stream_tap`, `add_frame_tap`, `call_device`, statistics |
 | `messages.py` | How long messages of the serial protocols are, for the live serial trigger |
+| `stored.py` | Finished traces under changed channel settings, for history, files and averages |
 | `history.py` | Past frames, limited by number and memory |
 | `autoset.py` | Looks at both inputs and proposes settings |
 
@@ -165,7 +170,17 @@ unsubscribe = scope.subscribe("result", callback)  # called on a worker thread
 ```
 
 Events: `result`, `state`, `settings`, `error`, `device`, `references`, `mask`, `mask_fail`. When the scope is unplugged, the
-instrument tries to open it again every second and continues what was going on.
+instrument tries to open it again every second and continues what was going on. A record that was put on display with
+`show_frame` or `show_session` is marked `stored` and takes no part in statistics and averages.
+
+### `automation/`
+
+| Module | Content |
+|---|---|
+| `scpi.py` | The command table, the parser and the TCP server. The table also makes `docs/SCPI.md` and checks every value |
+| `script.py` | `ScopeApi`, the object `scope` of the scripts, and `ScriptRunner`, which runs a script on its own thread and can stop it |
+
+Several settings that come in one message or call are checked first and then changed together, or not at all.
 
 ### `ui/`
 
@@ -173,7 +188,9 @@ instrument tries to open it again every second and continues what was going on.
 |---|---|
 | `app.py` | Start: log file, crash reports, high-DPI, `QApplication` |
 | `state.py` | `AppState`: instrument events as Qt signals on the GUI thread; `bind(widget, "path")` connects a widget with a setting in both directions |
-| `main_window.py`, `actions.py`, `undo.py` | Menus, toolbar, docks, search for the scope, commands and shortcuts, undo |
+| `connector.py` | Searches, connects and releases the scope; banner, welcome and device window follow it |
+| `borrow.py` | Whose settings are in use: puts those of the user aside for demo signals and files, and lends them to tools |
+| `main_window.py`, `actions.py`, `undo.py` | Menus, toolbar, docks, banner, commands and shortcuts, undo |
 | `control_panel.py`, `info_strip.py` | The controls and the line of badges |
 | `scope_view.py`, `scope_items.py`, `overview.py`, `cursors.py`, `annotations.py` | The screen, painted with QPainter |
 | `docks/` | One module per panel; `registry.py` lists them, `base.py` and `common.py` have the shared parts |
@@ -181,7 +198,13 @@ instrument tries to open it again every second and continues what was going on.
 | `theme.py`, `widgets.py`, `plots.py`, `icons.py`, `files.py` | Colours, controls, plots, icons, file dialogs |
 
 Widgets never keep settings. They show what the instrument says and ask it to change something. Panels are built when they
-are shown for the first time; one that fails is replaced by an explanation and does not stop the program.
+are shown for the first time; one that fails is replaced by an explanation and does not stop the program. A panel gets
+results only while the user can see it, and rests after every update, so that the live display comes first
+(`docks/base.py`).
+
+**Settings of the user.** `SettingsKeeper` in `borrow.py` knows them, whatever is on display; `keeper.own` is what gets
+saved. Code that shows a file does so inside of `looking_at_file(state)`. A tool that drives the scope, like the frequency
+sweep, calls `borrow_settings(state)`, changes settings through the loan only, and gives it back in any case.
 
 ## How to add something
 
@@ -209,9 +232,22 @@ Tests fail when a table or a command list is out of date. Look at the pictures b
 
 ## Packaging
 
-`packaging/windows/build.ps1` runs PyInstaller with `packaging/scopestudio.spec`, copies driver package, documents and
-licence beside the program, and builds the installer with Inno Setup (`installer.iss`) and a portable ZIP, which is the
-same folder with the file `portable.flag`. libusb is downloaded as an official release and checked by SHA-256.
+`packaging/windows/build.ps1` needs 64-bit Python 3.13 on Windows. It works in this order:
+
+1. It installs exactly the packages of `packaging/requirements-windows.txt` with `--require-hashes`.
+   `packaging/lock_requirements.py` makes this list.
+2. It downloads the official release of libusb and checks its SHA-256.
+3. It runs PyInstaller with `packaging/scopestudio.spec`.
+4. It copies driver package, documents and licence beside the program.
+5. It builds the installer with Inno Setup (`installer.iss`) and a portable ZIP, which is the same folder with the file
+   `portable.flag`.
+
+Inno Setup and 7-Zip are those of the machine; their versions are not pinned.
+
+**Licence texts.** The spec calls `packaging/licenses/collect_licenses.py`. It traces every bundled file to its origin, writes
+the folder `licenses`, and stops the build if a text is missing. `packaging/licenses/components.toml` describes the parts
+that bring no text of their own. After an update of PySide6, run `python packaging/licenses/qt_notices.py VERSION`: it
+collects the notices of the libraries inside of Qt.
 
 The Start menu entry *User manual* opens `docs\MANUAL.html`. It is made by
 

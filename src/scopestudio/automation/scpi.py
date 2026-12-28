@@ -1874,7 +1874,7 @@ def _waveform_commands() -> tuple[Command, ...]:
         local("WAVeform:FORMat", "format", Words({"ASCii": "ascii", "BYTE": "byte", "WORD": "word", "REAL": "real"}), "Numbers as text, unsigned 8-bit or 16-bit codes, or 32-bit floating point."),
         local("WAVeform:BORDer", "big_endian", Words({"LSBFirst": False, "MSBFirst": True}), "Byte order of WORD and REAL. PCs and PyVISA want LSBFirst, the default."),
         local("WAVeform:TYPE", "part", Words({"NORMal": "y", "MINimum": "y_min", "MAXimum": "y_max"}), "Samples, or the lower or upper envelope of peak detect and envelope mode."),
-        local("WAVeform:RANGe", "range", Words({"SCReen": "screen", "RECord": "record"}), "What the screen shows, or the whole record. After a stop that is everything in the memory, up to 4 million samples before and after the trigger."),
+        local("WAVeform:RANGe", "range", Words({"SCReen": "screen", "RECord": "record"}), "What the screen shows, or the whole record. After a stop that is everything in the memory, up to 4 million samples, or the whole record if a longer one is chosen."),
         local("WAVeform:STARt", "start", Integer(1, 1_000_000_000), "First sample of the range, counted from 1."),
         local("WAVeform:STOP", "stop", index, "Last sample; 0 = MAX = end of the range."),
         local("WAVeform:POINts", "points", index, "Send at most this many points by leaving out samples; 0 = MAX = all."),

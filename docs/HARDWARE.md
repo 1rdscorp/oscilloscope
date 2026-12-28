@@ -82,7 +82,8 @@ There is no Microsoft OS descriptor. Windows never binds WinUSB by itself, and *
 - The hex file has 6924 bytes in 283 records, addresses 0x0000 to 0x3FB7, no extended addresses. Check every checksum.
 - The last write may fail with an I/O error, because the device disappears. That is success.
 - The device leaves the bus for about 1.6 s (calculated from `RENUMERATE_UNCOND()`), then Windows enumerates it. On
-  first use Windows also installs the driver for the second ID.
+  first use, and on a port that is new to it, Windows also installs the driver for the second ID. The program allows it 60 s
+  (`DRIVER_GRACE`) before it reports a missing driver.
 - The firmware lives in RAM. After unplugging or sleep the scope is back at its first ID. It cannot be bricked this way.
 
 ## Vendor requests
@@ -148,6 +149,10 @@ safe:
    time.
 
 Never submit reads while an old stream is still running. To stop, cancel the transfers, wait for them, then send `E3 00`.
+
+While nothing is sampled, no transfer tells that the cable was pulled, and a request would be a poor test because it stops
+sampling. The program looks once a second whether the device is still on the bus (`connected`). After a sleep of the PC the
+device can still be listed although its handle is dead; only the next request finds that out.
 
 ## Scaling
 
@@ -223,7 +228,7 @@ Red and blinking: the firmware runs and waits. Green: sampling. The host cannot 
 These need a real scope. If you can answer one, please open an [issue](https://github.com/1rdscorp/oscilloscope/issues).
 
 1. Best size and number of transfers on Windows, and whether 24 MB/s run without gaps.
-2. Time for the re-enumeration, and for the first driver installation.
+2. Time for the re-enumeration, and for the first driver installation: are 60 s enough?
 3. `bcdDevice` before the upload.
 4. Content of the EEPROM from address 88 on.
 5. Error of the crystal.

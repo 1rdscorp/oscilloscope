@@ -24,7 +24,7 @@ ruff check . && ruff format --check .             # style, as in CI
 
 | Files | What they check | How |
 |---|---|---|
-| `test_measurements`, `test_spectrum`, `test_power`, `test_jitter`, `test_bode`, … | Signal processing | Synthetic signals whose result is known in closed form |
+| `test_measurements`, `test_spectrum`, `test_filters`, `test_power`, `test_jitter`, `test_bode`, … | Signal processing | Synthetic signals whose result is known in closed form |
 | `test_decoder_*`, `test_decoders_misc_*`, `test_logic` | Decoders | Bit streams from transmitters that were written independently of the decoders, also with errors, noise and cut frames |
 | `test_trigger_*` | Trigger | Constructed signals with known positions |
 | `test_protocol` | Tables and coding | Compared with the firmware source |
@@ -34,8 +34,11 @@ ruff check . && ruff format --check .             # style, as in CI
 | `test_export_import`, `test_session`, `test_recorder_logger`, `test_io_regressions`, `test_report_presets` | Files | Round trips, damaged files, full disks |
 | `test_scpi`, `test_script_cli` | Automation | Every SCPI command over real sockets; every command of the command line |
 | `test_instrument`, `test_demo_device`, `test_siggen` | The whole headless program | On the demo device |
+| `test_*_regressions`, `test_second_review_*`, `test_integration_details` | Errors that were found once | The smallest case that showed the error |
+| `test_driver_setup` | The driver setup | With a stand-in for PowerShell and Windows |
 | `ui/` | The window | Driven like a user does, with mouse, wheel and keys |
 | `test_selftest` | The self-test itself | Also that it notices failures and always ends |
+| `test_packaging` | The Windows package | Licence texts, pinned packages, and that spec, scripts, installer and workflow fit together |
 | `test_docs` | Documentation | Links, pictures, anchors, tables and commands |
 
 ## The two models of the scope
@@ -85,9 +88,17 @@ package the program is `ScopeStudio6022-cli.exe`; `ScopeStudio6022.exe --self-te
 
 ## Continuous integration
 
-`.github/workflows/build.yml` runs the tests on Linux and Windows. It then builds the installer on Windows, installs it
-silently on two versions of Windows, checks that Windows chooses the driver package for both USB IDs, runs the self-test of the
-installed program, uninstalls it, and checks that neither files nor certificates are left.
+`.github/workflows/build.yml` has these jobs:
+
+| Job | Runs on | What it checks |
+|---|---|---|
+| `test` | Ubuntu, Windows Server 2025 | Style and all tests |
+| `driver` | Windows Server 2022 and 2025 | The driver script on its own: install, install again as an update, remove. No private key, certificate or package is left. On Server 2022, Windows also has to choose WinUSB for the five USB IDs, with stand-in devices made by `devgen` |
+| `package` | Windows Server 2025 | Builds program folder, installer and portable ZIP |
+| `install-test` | Windows Server 2022 and 2025 | Silent installation with the driver, licence texts, self-test of the installed program, silent removal within a minute that leaves nothing behind |
+
+Windows Server 2025 is build 26100, the same generation as Windows 11 24H2. `devgen` belongs to the Windows Driver Kit, which
+only the older machine has. No job sees a real scope, a client edition of Windows 10 or 11, or Windows for ARM.
 
 ## Checklist for a real scope
 
@@ -98,12 +109,13 @@ multimeter and a battery help. Every item says what should happen. Please report
 **Driver and connection**
 
 - [ ] 1. Install the program with the driver step, then plug in the scope. It connects within a minute. Note whether Windows
-      asked anything, and how long it took.
+      asked anything, how long it took, and the version of Windows.
 - [ ] 2. The LED blinks red when stopped and is green when running.
 - [ ] 3. *Tools > Connect or change scope > Details*: speed 480 Mbit/s, driver WinUSB, RAW_IO on. Press *Copy report*.
-- [ ] 4. Pull the cable while it runs. The program says so and keeps the waveform. Plug it in again, also into another port:
-      it continues with the same settings.
-- [ ] 5. Put the PC to sleep and wake it up. It continues.
+- [ ] 4. Pull the cable while it runs, and once while it is stopped. The program says so within a second or two and keeps the
+      waveform. Plug it in again, also into another port: it continues with the same settings.
+- [ ] 5. Put the PC to sleep and wake it up, once while it runs and once while it is stopped. It continues. Note whether you
+      had to press a button twice.
 
 **Stream**
 

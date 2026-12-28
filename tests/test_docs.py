@@ -2,6 +2,7 @@
 """The documentation: links, pictures, anchors, tables and commands must fit the program."""
 
 import ast
+import json
 import re
 import shlex
 import socket
@@ -154,6 +155,26 @@ def test_numbers_in_the_readme():
         ("{} windows", len(WINDOWS)),
     ):
         assert wording.format(number) in text
+
+
+def test_modules_in_the_architecture_are_those_of_the_program():
+    """Decoders, panels and dialogs are described as a group, everything else by its name."""
+    source = ROOT / "src" / "scopestudio"
+    text = (DOCS / "ARCHITECTURE.md").read_text(encoding="utf-8")
+    named = set(re.findall(r"`(?:[\w./]+/)?(\w+\.py)`", text))
+    groups = {source / "decoders", source / "ui" / "docks", source / "ui" / "dialogs"}
+    single = {f.name for f in source.rglob("*.py") if f.parent not in groups and not f.name.startswith("__")}
+    assert not single - named, "missing in docs/ARCHITECTURE.md"
+    present = {f.name for top in ("src", "packaging", "docs", "tests") for f in (ROOT / top).rglob("*.py")}
+    assert not named - present, "does not exist any more"
+
+
+def test_settings_file_in_the_manual_is_accepted():
+    from scopestudio.core.types import from_dict, to_dict
+
+    example = json.loads(re.search(r"for example `(\{.*?\})`; the others", MANUAL.read_text("utf-8"))[1])
+    usual, changed = to_dict(ScopeSettings()), to_dict(from_dict(ScopeSettings, example))
+    assert {key for key in usual if usual[key] != changed[key]} == example.keys()
 
 
 def test_every_trigger_type_and_mode_is_explained():

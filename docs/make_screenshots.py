@@ -13,9 +13,11 @@ change of the user interface and look at every picture before it is committed.
 from __future__ import annotations
 
 import argparse
+import atexit
 import io
 import os
 import re
+import shutil
 import sys
 import tempfile
 import time
@@ -49,8 +51,11 @@ from scopestudio.ui.state import AppState
 IMAGES = Path(__file__).with_name("images")
 SIZE = (1440, 900)  # logical pixels; QT_SCALE_FACTOR doubles them
 MANUAL_WIDTH = 655  # pixels of a picture in the manual
+MANUAL_MODE = "--manual" in sys.argv
 MAX_BYTES = 400_000
 ATTEMPTS = 3
+
+atexit.register(shutil.rmtree, os.environ["SCOPESTUDIO_HOME"], ignore_errors=True)
 
 
 class Studio:
@@ -172,13 +177,16 @@ Shot = Callable[[Studio], "QWidget | tuple[QWidget, QRect]"]
 
 
 def main_window(s: Studio) -> QWidget:
-    """Input and output of a filter with cursors and measurements."""
+    """Input and output of a filter with cursors, names and measurements."""
     s.scenario("RC low pass", 0.3)
+    s.set(ch1__label="Input", ch2__label="Output")
     s.state.set(
         "measurements", measure("vpp CH1", "vpp CH2", "freq CH1", "phase_fft CH1 CH2", "ratio CH1 CH2")
     )
     s.set(cursors=CursorSettings(mode="both", source="CH1", t1=-0.25e-3, t2=0.75e-3, y1=-2.0, y2=2.0))
     s.panel("measurements", 230, 4.0)
+    if MANUAL_MODE:  # the readout covers a part of the waveform if the screen is low
+        s.window.docks["measurements"].close()
     s.stop()
     return s.window
 
@@ -193,7 +201,9 @@ def i2c(s: Studio) -> QWidget:
 def spectrum(s: Studio) -> QWidget:
     """Two tones and their intermodulation products."""
     s.scenario("Audio two-tone", 0.3)
-    s.panel("spectrum", 420, 0.5)
+    panel = s.panel("spectrum", 420, 0.5)
+    if MANUAL_MODE:
+        panel.splitter.setSizes([400, 250])
     s.set(spectrum__average="rms", spectrum__average_count=16)
     s.set(spectrum__ref_level_db=20.0, spectrum__db_per_div=15.0, spectrum__peak_count=6)
     s.wait(3.0)
@@ -209,6 +219,7 @@ def measurements(s: Studio) -> QWidget:
         measure("freq CH1", "vpp CH1", "vamp CH1", "overshoot_pos CH1", "rise_time CH1", "duty_pos CH1"),
     )
     panel = s.panel("measurements", 360, 0.5)
+    panel.splitter.setSizes([360, 290] if MANUAL_MODE else [616, 490])
     next(b for b in panel.findChildren(QAbstractButton) if b.text() == "Histogram").click()
     panel.findChild(QTableView).selectRow(3)
     panel.reset_statistics()  # without the records from before the change of the time base
@@ -249,6 +260,8 @@ def bode(s: Studio) -> QWidget:
     s.scenario("RC low pass", 0.3)
     s.set(bode__start_hz=50.0, bode__stop_hz=20e3, bode__points=30)
     panel = s.panel("bode", 520, 0.5)
+    if MANUAL_MODE:  # the settings would leave no room for the plots
+        panel.splitter.widget(0).hide()
     panel.start_sweep()
     s.wait(1.0)
     s.wait(90.0, lambda: not panel.running)
@@ -291,7 +304,7 @@ def calibration(s: Studio) -> QWidget | tuple[QWidget, QRect]:
     steps = next(b for b in wizard.findChildren(QAbstractButton) if b.text() == "Measure zero")
     left = steps.mapTo(wizard, QPoint(0, 0)).x() - 12
     # The whole window is too wide for the manual, but the list of the steps is not needed there.
-    return (wizard, QRect(left, 8, 760 - left, 506)) if "--manual" in sys.argv else wizard
+    return (wizard, QRect(left, 8, 760 - left, 506)) if MANUAL_MODE else wizard
 
 
 def probe(s: Studio) -> QWidget:

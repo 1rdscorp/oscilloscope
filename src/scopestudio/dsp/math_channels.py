@@ -40,6 +40,7 @@ import scipy.signal
 
 from ..core.types import FilterKind, MathSettings, Trace
 from .filters import zero_phase_butterworth
+from .interpolation import linear_resample, sinc_resample
 from .jitter import find_edges
 from .spectrum import fill_gaps
 
@@ -605,6 +606,42 @@ def _delay(grid: TimeGrid, x: _Value, seconds: _Value) -> _Value:
         shift = round(shift)  # 100u / 1u must hit the samples exactly
     index = np.arange(grid.n, dtype=np.float64)
     return _Value(np.interp(index - shift, index, _array(grid, x), left=np.nan, right=np.nan), x.unit)
+
+
+@_function(
+    "resample(x, rate, mode=1)",
+    "x as if sampled only rate times per second, without a filter before it, so aliasing shows. "
+    "Between those samples: mode 0 holds the value, 1 draws straight lines, 2 follows sin(x)/x",
+    "Time",
+    numbers=(1, 2),
+)
+def _resample(grid: TimeGrid, x: _Value, rate: _Value, mode: _Value = _Value(np.float64(1))) -> _Value:
+    per_second, kind = float(rate.data), float(mode.data)
+    if not (math.isfinite(per_second) and per_second > 0):
+        raise MathError("the sample rate must be above 0")
+    if kind not in (0, 1, 2):
+        raise MathError("the mode is 0 (hold), 1 (straight lines) or 2 (sin(x)/x)")
+    if per_second * grid.dt >= 1 - 1e-9:
+        return _Value(_array(grid, x), x.unit)  # nothing to leave out
+    # The new samples stand at whole multiples of their interval, so that one falls on the trigger.
+    position = (grid.t0 + np.arange(grid.n, dtype=np.float64) * grid.dt) * per_second
+    first, last = math.ceil(position[0] - 1e-6), math.floor(position[-1] + 1e-6)
+    if last < first:
+        return _Value(np.full(grid.n, np.nan), x.unit)  # none of the new samples falls into the record
+    instants = np.arange(first, last + 1, dtype=np.float64) / per_second
+    position -= first
+    nearest = np.rint(position)
+    position = np.where(np.abs(position - nearest) < 1e-6, nearest, position)
+
+    def through_fewer(v: np.ndarray) -> np.ndarray:
+        few = linear_resample(v, grid.t0, grid.dt, instants)
+        if kind == 0:
+            held = few[np.clip(np.floor(position), 0, len(few) - 1).astype(np.int64)]
+            return np.where(position < 0, np.nan, held)
+        between = linear_resample if kind == 1 else sinc_resample
+        return between(few, 0.0, 1.0, position, fill=math.nan)
+
+    return _Value(_through(_array(grid, x), through_fewer), x.unit)
 
 
 def _analytic(x: np.ndarray) -> np.ndarray:

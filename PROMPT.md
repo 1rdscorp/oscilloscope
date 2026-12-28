@@ -2,7 +2,7 @@
 
 > This is the prompt the program in this repository was built from. It is self-contained: paste it into
 > a capable coding agent, together with nothing else, to rebuild, extend or re-target the project.
-> The feature IDs (`TRG-04` and so on) are used in the docs.
+> The feature IDs (`TRG-04` and so on) are short names for talking about a feature.
 
 ---
 
@@ -23,7 +23,7 @@ trigger. Never present a software workaround as a hardware capability.
 |---|---|
 | Controller | Cypress FX2LP, no program flash. Firmware is uploaded to RAM after every power-up |
 | USB IDs | `04B4:6022` before upload, `04B5:6022` after. The stock firmware uses the same second ID, so check `bcdDevice == 0x0210` |
-| Upload | Vendor request `0xA0`: hold CPU (`0xE600 <- 1`), write segments, release (`0xE600 <- 0`). Device leaves the bus for ~1.6 s |
+| Upload | Vendor request `0xA0`: hold CPU (`0xE600 <- 1`), write segments, release (`0xE600 <- 0`). Device leaves the bus for ~1.6 s. The first time on a PC, Windows then has to install the driver for the second ID; allow it a minute before you report a missing driver |
 | Commands | `E0/E1` gain CH1/CH2 (1, 2, 5, 10) · `E2` rate code · `E3` 1 = start, 0 = stop · `E4` channels (1, 2) · `E5` AC/DC (modified units) · `E6` calibration output · `A2` EEPROM |
 | Trap 1 | **Every vendor request (`A2`, `E0`–`E7`) stops sampling.** Apply all pending settings, then send `E3 01` last |
 | Trap 2 | **FIFO overflow is silent.** No flag, no counter. Compare received samples with elapsed time and tell the user |
@@ -40,7 +40,7 @@ trigger. Never present a software workaround as a hardware capability.
 
 ## Architecture rules
 
-1. Python 3.13, PySide6, pyqtgraph, NumPy/SciPy, python-libusb1. Licence GPL-3.0-or-later (required by the firmware).
+1. Python 3.13, PySide6, pyqtgraph, NumPy/SciPy, python-libusb1. Licence GPL-3.0-or-later, which fits the firmware (LGPL-2.1-or-later, parts GPL-2.0-or-later).
 2. Everything except `ui/` is headless and never imports Qt. The GUI, the SCPI server and user scripts all drive the same `Instrument` façade.
 3. One data model (`core/types.py`): settings are dataclasses that round-trip through JSON; a `Frame` is a set of traces that share the trigger instant `t = 0`.
 4. Signal path: device thread → ring buffer → trigger search → frame → analysis worker → GUI. The GUI thread never touches USB and never runs DSP. When analysis falls behind, frames are dropped, never queued without limit.
@@ -119,7 +119,7 @@ trigger. Never present a software workaround as a hardware capability.
 - AUT-01 SCPI server on TCP (local only by default) with `*IDN?`, all settings, waveform and measurement queries. AUT-02 Script console and Python scripts against the `Instrument` API. AUT-03 Command line for headless capture.
 
 ### Windows — `WIN`
-- WIN-01 One setup.exe with Start-menu entry, uninstaller, file association, silent mode. WIN-02 Optional step that installs the Microsoft WinUSB driver for both USB IDs; undone by the uninstaller. WIN-03 The same step from inside the program, and manual instructions for people who do not want it.
+- WIN-01 One setup.exe with Start-menu entry, uninstaller, file association, silent mode. WIN-02 Optional step that assigns WinUSB, which is part of Windows, to the USB IDs of all models before and after the upload; undone by the uninstaller. It needs an INF with a signature that Windows trusts: a certificate made on the PC, whose private key is destroyed after signing. Windows for ARM does not accept that. WIN-03 The same step from inside the program, and manual instructions for people who do not want it.
 
 ## Engineering requirements
 

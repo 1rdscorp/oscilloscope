@@ -242,7 +242,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p = add("capture", _capture, "capture a record and save it")
     p.add_argument("-o", "--output", action="append", required=True, metavar="FILE", help="file to write, may be repeated; the ending chooses the format (also .pdf for a report); - is standard output")  # fmt: skip
-    p.add_argument("--whole-record", action="store_true", help="write everything that was in the memory, up to 4 million samples, instead of what the screen would show")  # fmt: skip
+    p.add_argument("--whole-record", action="store_true", help="write everything that was in the memory (up to 4 million samples, or the whole record if a longer one is chosen) instead of what the screen would show")  # fmt: skip
     p.add_argument(
         "--count",
         type=_whole_number(1),

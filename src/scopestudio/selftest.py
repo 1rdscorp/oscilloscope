@@ -31,7 +31,7 @@ import traceback
 from collections.abc import Callable, Iterator
 from dataclasses import asdict, dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, TextIO
 
 import numpy as np
 
@@ -94,11 +94,6 @@ def check_imports() -> str:
     names += ["scipy.signal", "scipy.fft", "scipy.ndimage", "usb1", "reportlab.pdfgen.canvas"]
     for name in names:
         importlib.import_module(name)
-    if getattr(sys, "frozen", False):
-        from scopestudio.ui.dialogs.about import UNKNOWN, component_versions
-
-        nameless = [k for k, version in component_versions().items() if version in (UNKNOWN, "missing")]
-        expect(not nameless or nameless == ["sounddevice"], f"no version of {', '.join(nameless)}")
     try:
         importlib.import_module("sounddevice")
     except Exception as error:
@@ -421,6 +416,7 @@ class WindowTest:
         yield "Window: application", self._guarded(self._create_application)
         if self._app is None:
             return
+        yield "Window: versions", self._check_versions
         yield "Window: main window", self._guarded(self._create_window)
         if self._window is None:
             return
@@ -476,6 +472,16 @@ class WindowTest:
         self._qt_handler = qInstallMessageHandler(self._qt_message)
         self._app = create_application(["self-test"])
         return f"Qt {qVersion()}, platform {self._app.platformName()}"
+
+    def _check_versions(self) -> str:
+        """Help > About and bug reports name every library, which a package can lose."""
+        from scopestudio.ui.dialogs.about import UNKNOWN, component_versions
+
+        versions = component_versions()
+        nameless = [name for name, version in versions.items() if version in (UNKNOWN, "missing")]
+        # PortAudio does not start on a computer without sound.
+        expect(not nameless or nameless == ["sounddevice"], f"no version of {', '.join(nameless)}")
+        return f"{len(versions)} libraries"
 
     def _create_window(self) -> str:
         from PySide6.QtCore import QSettings
@@ -619,6 +625,7 @@ class SelfTest:
     def __init__(self, path: Path | None, *, window: bool = True) -> None:
         self.path = path
         self.window = window
+        self._stacks: TextIO | None = None
         self.outcomes: list[Outcome] = []
         self._lock = threading.Lock()
         self._current: dict[str, float] = {}  # running checks and when they began
@@ -661,6 +668,7 @@ class SelfTest:
     # -- execution ---------------------------------------------------------------------
 
     def run(self) -> int:
+        self._arm_last_resort()
         threading.Thread(target=self._watch, name="self-test watchdog", daemon=True).start()
         try:
             self._run_headless(headless_checks())
@@ -668,6 +676,7 @@ class SelfTest:
                 self._run_window()
         finally:
             self._finished.set()
+            self._disarm_last_resort()
         failures = [outcome for outcome in self.outcomes if not outcome.ok]
         for outcome in failures:
             _tell(f"\n{outcome.name}\n{outcome.error}")
@@ -721,8 +730,23 @@ class SelfTest:
         finally:
             test.close()
 
+    def _arm_last_resort(self) -> None:
+        """End the process even if a hanging thread holds the interpreter, so that :meth:`_watch` cannot run."""
+        folder = self.path.parent if self.path is not None else Path(tempfile.gettempdir())
+        # Stays open: the traceback is written by a thread that knows nothing of Python objects.
+        with contextlib.suppress(OSError):
+            self._stacks = open(folder / "self-test-hang.txt", "w", encoding="utf-8")
+            faulthandler.dump_traceback_later(TIME_LIMIT + 10, exit=True, file=self._stacks)
+
+    def _disarm_last_resort(self) -> None:
+        faulthandler.cancel_dump_traceback_later()
+        if self._stacks is not None:
+            self._stacks.close()
+            with contextlib.suppress(OSError):
+                os.unlink(self._stacks.name)
+
     def _watch(self) -> None:
-        """Last resort if the main thread hangs, for example in a message box nobody answers."""
+        """Ends the test if the main thread hangs, for example in a message box nobody answers."""
         if self._finished.wait(TIME_LIMIT):
             return
         with self._lock:

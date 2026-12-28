@@ -198,6 +198,45 @@ def test_delay(traces):
     np.testing.assert_allclose(earlier[:-3], np.sin(2 * np.pi * 1000 * (T[:-3] + 2.5e-6)), atol=1e-4)
 
 
+def test_resample_keeps_only_some_samples(traces):
+    x = traces["CH1"].y  # 1 kHz sine, 1 MS/s
+    kept = np.arange(0, len(x), 50)  # 20 kS/s
+    for mode in (0, 1, 2):
+        y = value(f"resample(CH1, 20k, {mode})", traces)
+        assert len(y) == len(x)
+        np.testing.assert_allclose(y[kept], x[kept], atol=1e-6)
+    held = value("resample(CH1, 20k, 0)", traces)
+    np.testing.assert_allclose(held, np.repeat(x[kept], 50)[: len(x)], atol=1e-6)
+    lines = value("resample(CH1, 20k)", traces)
+    np.testing.assert_allclose(lines[25 : kept[-1] : 50], (x[kept[:-1]] + x[kept[1:]]) / 2, atol=1e-6)
+    assert np.isnan(lines[kept[-1] + 1 :]).all()  # nothing is known after the last new sample
+    smooth = value("resample(CH1, 20k, 2)", traces)
+    np.testing.assert_allclose(smooth[1000:-1000], x[1000:-1000], atol=2e-3)
+
+
+def test_resample_shows_aliasing_and_starts_at_the_trigger():
+    t = -333.4e-6 + np.arange(20_000) * 1e-6
+    x = Trace("CH1", np.sin(2 * np.pi * 11e3 * t), 1e-6, -333.4e-6)
+    y = mc.evaluate("resample(CH1, 10k, 2)", {"CH1": x}).y
+    inside = slice(2500, -2500)
+    np.testing.assert_allclose(y[inside], np.sin(2 * np.pi * 1e3 * t)[inside], atol=0.02)
+    held = mc.evaluate("resample(CH1, 10k, 0)", {"CH1": x}).y
+    steps = t[1:][np.abs(np.diff(held)) > 1e-3]
+    offset = steps * 10e3 - np.rint(steps * 10e3)
+    assert len(steps) > 150 and np.abs(offset).max() < 0.0101  # at multiples of 100 us
+
+
+def test_resample_with_missing_samples_and_enough_rate(traces):
+    y = traces["CH1"].y.copy()
+    y[700:720] = np.nan
+    gap = value("resample(CH1, 100k)", {"CH1": tr("CH1", y)})
+    assert np.isnan(gap[700:720]).all() and np.isfinite(gap[:700]).all() and np.isfinite(gap[720:-20]).all()
+    np.testing.assert_array_equal(value("resample(CH1, fs)", traces), traces["CH1"].y)
+    late = Trace("CH1", np.ones(100), 1e-6, 1e-6)
+    assert np.isnan(mc.evaluate("resample(CH1, 1k)", {"CH1": late}).y).all()  # no new sample in the record
+    assert mc.evaluate("resample(CH1, 20k)", traces).unit == mc.evaluate("CH1", traces).unit
+
+
 def test_am_and_fm_demodulation():
     am = 1 + 0.5 * np.sin(2 * np.pi * 500 * T)
     y = value("envelope(CH1)", {"CH1": tr("CH1", 3.0 + am * np.sin(2 * np.pi * 50e3 * T))})
@@ -461,7 +500,7 @@ def test_validation_accepts_what_it_should():
 
 @pytest.mark.parametrize(
     "expression",
-    ["lowpass(CH1, -1)", "lowpass(CH1, 1k, 99)", "bandpass(CH1, 2k, 1k)", "avg(CH1, 0)", "schmitt(CH1, 2, 1)", "notch(CH1, 0)", "round(CH1, 99)", "delay(CH1, 0/0)"],
+    ["lowpass(CH1, -1)", "lowpass(CH1, 1k, 99)", "bandpass(CH1, 2k, 1k)", "avg(CH1, 0)", "schmitt(CH1, 2, 1)", "notch(CH1, 0)", "round(CH1, 99)", "delay(CH1, 0/0)", "resample(CH1, 0)", "resample(CH1, 1k, 3)"],
 )  # fmt: skip
 def test_impossible_arguments(expression, traces):
     with pytest.raises(mc.MathError, match=r"column 1"):
@@ -475,7 +514,7 @@ def test_help_table_is_complete():
     assert mc.FUNCTIONS["lowpass"].min_args == 2 and mc.FUNCTIONS["lowpass"].max_args == 3
     names = "abs sqrt sq exp ln log10 log2 sin cos tan asin acos atan atan2 sinh cosh tanh sign floor ceil round clip"
     names += " min max mean rms std median diff integ lowpass highpass bandpass notch avg delay envelope hilbert_phase"
-    names += " freq db dbv cumsum detrend normalise deadband schmitt where"
+    names += " freq db dbv cumsum detrend normalise deadband schmitt where resample"
     assert set(names.split()) <= set(mc.FUNCTIONS)
 
 

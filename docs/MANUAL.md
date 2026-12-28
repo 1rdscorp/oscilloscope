@@ -57,11 +57,12 @@ The setup needs administrator rights for the program folder and for the driver. 
 questions, `/MERGETASKS="!driver"` leaves the driver step out.
 
 **Portable version.** Unpack the ZIP file into a folder where you may write and start `ScopeStudio6022.exe`. Settings,
-calibration and recordings go into the folder `data` beside the program, nothing into your user profile. The driver
-has to be set up once on every PC, from *Help > USB driver assistant*.
+calibration and recordings go into the folder `data` beside the program, nothing into your user profile. If this folder
+cannot be written, for example on a write-protected stick, the program uses your user profile on this PC instead and says
+so in the status bar at the start. The driver has to be set up once on every PC, from *Help > USB driver assistant*.
 
 **Removing.** Uninstall the program in the Windows settings. This removes the driver and its certificate as well. Your
-files and settings stay.
+files and settings stay. If you uninstall with `/VERYSILENT`, a pin on the taskbar stays too; remove it by hand.
 
 ### What the driver step does
 
@@ -74,6 +75,10 @@ told to use it for the scope:
 3. WinUSB is assigned to both USB identities of the scope: `04B4:6022` after plugging it in and `04B5:6022` once its
    firmware runs.
 
+If you start the step from *Help > USB driver assistant*, the program releases the scope first and connects it again
+afterwards. The page has a log. It is the file `driver-setup.log` in the folder `driver` of the program, or, if that
+folder cannot be written, `%windir%\Logs\ScopeStudio6022-driver-setup.log`.
+
 **Undoing it:** *Help > USB driver assistant > Remove driver*, or uninstall the program. Unplug the scope and plug it
 in again: Windows then uses another matching driver, for example the one from Hantek if it is installed.
 
@@ -82,8 +87,9 @@ too.
 
 ### Assigning the driver by hand
 
-Use one of these ways on Windows for ARM, in companies that forbid own certificates, or if you do not want the
-automatic step. The driver assistant shows the same instructions.
+Use one of these ways in companies that forbid own certificates, or if you do not want the automatic step. On Windows
+for ARM only the way with the Device Manager is left: Windows accepts only drivers there that Microsoft has signed, so the
+button *Set up the USB driver* is disabled. The driver assistant shows the same instructions.
 
 **With Zadig** ([zadig.akeo.ie](https://zadig.akeo.ie)):
 
@@ -105,9 +111,13 @@ Windows remembers this for one USB port. Repeat it if you use another port.
 
 ### Connecting the scope
 
+At the first start a window with the safety rules asks how you want to begin: *Connect the scope*, *Demo mode* or *Set
+up the driver*. It closes when the scope is connected. You find it again under *Help > Safety notice*.
+
 Plug the scope into a USB port of the PC itself, with the original cable. The program looks for it every two seconds
 and connects by itself. After power-up the scope has no firmware; the program loads it, which takes about two seconds.
-The first time on a PC, Windows needs up to a minute more to set up the second identity.
+The first time on a PC, or on another USB port, Windows can need up to a minute more to set up the second identity. The
+program says so after five seconds. Leave the scope plugged in, or press *Demo mode* meanwhile.
 
 If something is missing, a banner above the waveform says what it is and offers the button that helps. *Tools > Connect
 or change scope* opens the device window:
@@ -130,8 +140,13 @@ or change scope* opens the device window:
 The LED of the scope: blinking red means that the firmware runs and the scope waits, green means that it samples, off
 means no power or no firmware.
 
-If the cable is pulled or the PC sleeps, the last waveform stays on the screen. Plug the scope in again and the program
-goes on with all settings.
+**Unplugging.** If the cable is pulled, the program notices it within about a second, also while the scope is stopped. The
+last waveform stays on the screen and can still be examined. Plug the scope in again and the program goes on with all
+settings. *Stop waiting* in the banner ends the waiting.
+
+**Using the scope with another program.** *Disconnect* in the device menu or window releases it. From then on the program
+does not touch the USB port, not even when you unplug the scope and plug it in again, until you press *Connect* or *Run*
+or choose a scope.
 
 ### First measurement
 
@@ -148,7 +163,7 @@ goes on with all settings.
 | Part | What it does |
 |---|---|
 | Toolbar | Run/stop, single, force, auto set; files and screenshot; cursors, zoom, XY, persistence; the most used panels; state of the acquisition; device menu |
-| Line of badges | Scale of every channel, time base, sample rate and record length, trigger. A click opens the controls |
+| Line of badges | Scale of every channel, time base, sample rate and record length, trigger. A click opens the controls. While the scope is stopped, or a file is shown, sample rate and length are those of the record on the screen; the tooltip has the values of the next run |
 | Overview strip | The whole record. The frame shows the part on the screen; drag it or its edges |
 | Screen | 10 × 8 divisions with traces, markers, cursors and decoded data |
 | Zoom window | A magnified part of the record, below the screen |
@@ -159,22 +174,31 @@ goes on with all settings.
 **Panels** can be moved, stacked as tabs, or detached with the small arrow in their title. *View > Reset layout* brings
 everything back.
 
+A panel works only while it is open and its tab is in front. This leaves the computing power to the waveform. Spectrum,
+spectrogram, voltmeter and XY plot stand still behind another tab; the exceptions are named in the chapters of the panels.
+Measurements, decoders, the mask test, a frequency sweep, the recorder and the measurement log go on. If several
+panels are side by side, each one is updated less often.
+
 ### Mouse
 
 | Where | Action | Effect |
 |---|---|---|
 | Screen | Wheel | Time base |
 | Screen | Ctrl+wheel | Volts per division of the active trace |
-| Screen | Shift+wheel, or horizontal wheel | Scroll through the record |
+| Screen | Shift+wheel, or horizontal wheel | Scroll through the record, while running too if it is longer than the screen |
 | Screen | Drag the background | Running: move the trigger point. Stopped: move through the record |
+| Screen | Double click on the background | Back to the trigger |
 | Screen | Shift+drag | Mark a rectangle that opens in the zoom window |
 | Screen | Click on a trace | Make it the active one |
 | Screen | Right click | Menu: put level or cursor here, curve style, reference, copy image |
 | Zero marker (left) | Drag, double click | Position; double click puts it into the centre |
 | Trigger marker *T* | Drag, double click | Level (right) or trigger point (top); double click: 50 % or centre |
 | Cursor | Drag, with Ctrl, with Shift | Move; snap to edges and levels; move both together |
+| Cursor | Double click | Put both cursors into view |
 | Decoded data | Double click | Zoom to this element |
 | Zoom window | Wheel, Ctrl+wheel | Zoom in time, zoom vertically |
+| Zoom window | Drag the background or the *T* marker | Move the zoom window along the record |
+| Zoom window | Double click on the *T* marker | Centre the zoom window on the trigger |
 | Knob | Wheel or drag, with Shift, double click | Change, fine steps, default value |
 
 Number fields understand prefixes and units: `2.5m`, `10 kHz`, `3us`.
@@ -220,6 +244,24 @@ nothing while you type into a field; **Esc** leaves the field.
 Every change of a setting can be taken back with Ctrl+Z, also a preset or auto set. The program keeps 100 steps.
 Changes that follow each other quickly, like turning a knob, count as one.
 
+- Moving a stopped record is not a step.
+- A frequency sweep and the probe assistant put the settings back themselves. Their changes are no steps, and undo is
+  disabled while they work.
+- Demo signals have their own list of steps. The one of the scope is back when the scope is connected.
+
+### Whose settings are in use
+
+The settings that you made for your scope, such as probe, unit and trigger, are kept apart from those that come with
+something else:
+
+- **Demo signals** bring their own settings. Yours are put aside and come back when the scope is connected. They are also
+  the ones that are saved. What you change in demo mode is lost, unless you save it as a [preset](#presets). Only changes in
+  the Display section, except persistence, and of the device options are kept.
+- **A file** (session, CSV, recording) is shown with settings that are stored in it or fit it. *Run*, *Single*, *Force* and
+  *Auto set* return to the live signal with your settings; the status bar says so. To measure with the settings of the
+  file instead, press *Run* and then Ctrl+Z, or save them as a preset while the file is open.
+- A session **without a waveform** is a setup. Its settings are used at once.
+
 ## Running and triggering
 
 The 6022BE has **no trigger circuit**. It sends a continuous stream of samples and the program searches it. This has
@@ -234,13 +276,18 @@ consequences:
 
 | Command | Effect |
 |---|---|
-| Run/stop (Space) | Acquire continuously. After a stop you can move and zoom through everything that is in the memory, up to 4 million samples per channel |
-| Single (Enter) | Wait for one trigger event, then stop |
-| Force (T) | Take a record now |
-| Auto set (Ctrl+A) | Looks at both inputs for a moment and chooses range, position, time base and an edge trigger. Channels without a signal are switched off. Probe, unit, name, filters and AC coupling stay as they are |
+| Run/stop (Space) | Acquire continuously. After a stop you can move and zoom through everything that is in the memory: 4 million samples per channel at most, or a whole record if you have chosen a longer one |
+| Single (Enter) | Wait for one trigger event, then stop. With averaging, envelope or segments: wait for a complete set |
+| Force (T) | Take a record now. During a single average, it ends the average with the records collected so far |
+| Auto set (Ctrl+A) | Looks at both inputs for a moment and chooses range, position, time base and an edge trigger. Channels without a signal are switched off. Probe, unit, name, filters, AC coupling and *Null* stay as they are |
 
-Changing a setting while the scope is stopped computes the stored record again: volts per division, filters, math,
-decoders and trigger level all work on old data. Only input range, sample rate and the number of channels need new data.
+Changing a setting while the scope is stopped computes the stored record again: volts per division, probe, filters, math
+and decoders all work on old data, and new trigger settings move the trigger to the nearest event that fits them. Only
+input range, sample rate and the number of channels need new data. The same happens while the scope waits for a trigger: the
+record on the screen follows at once. Trigger settings, however, apply to the next record then.
+
+**Moving a stopped record.** The screen can be moved to any place of it. Measurements with the gate *Screen* and exports of
+the range *Screen* follow, and a session remembers the place. The next *Run*, *Single* or *Force* returns to the trigger.
 
 **Trigger modes**
 
@@ -271,7 +318,7 @@ the event.
 | Coupling | Effect | Use it for |
 |---|---|---|
 | DC | No filter | Normal case |
-| AC | Removes the DC part, the level refers to the mean | A small signal on a large DC voltage |
+| AC | Removes the DC part, the level counts from the mean of the trace as it is shown | A small signal on a large DC voltage |
 | LF reject | Removes everything below about 50 kHz | Fast edges on hum |
 | HF reject | Removes everything above about 50 kHz | Slow signals with noise |
 | Noise reject | Double hysteresis | Noisy signals |
@@ -316,12 +363,12 @@ Every channel has its section in the controls, with *More* for the seldom used s
 | Position | Moves the zero line. Dragging the marker at the left edge does the same |
 | Coupling | DC: as it is. AC: without the DC part. GND: shows the zero line |
 | Probe | ×0.1 to ×1000. Set it like the switch on the probe. All readings then refer to the tip of the probe |
-| Label, Colour, Invert | Text beside the trace, own colour, turned upside down |
+| Label, Colour, Invert | A name beside the zero marker, also in the zoom window and in pictures; own colour; turned upside down |
 | Probe factor, Unit, Scale, Offset | For other probes and for transducers, for example `10 A/V` for a clamp with 100 mV/A |
 | Filter | Low pass (bandwidth limit), high pass, band pass, notch; order 1 to 12, four designs |
 | Input range | Automatic, or fixed to ±5, ±2.5, ±1 or ±0.5 V |
 | Deskew | Shifts the channel in time, to make up for cables of different length |
-| Zero, Null | Adds a voltage to the reading. *Null* makes the present mean value zero |
+| Zero, Null | Adds a voltage to the reading. *Null* makes the present mean value zero. The automatic input range takes it into account |
 
 **Ranges and resolution.** The scope has four input ranges. The smaller the range, the finer the steps of its 8-bit
 converter:
@@ -375,12 +422,15 @@ be fulfilled, the reason appears in the status bar and in the Acquisition sectio
   Do not rely on times measured this way.
 - **CH2 alone** needs both channels in the hardware, so the limits for two channels apply.
 
+- **Long records.** If you choose a record that is longer than the screen, you can scroll through it while the scope runs,
+  with Shift+wheel or in the overview strip. The view stays there from record to record.
+
 **Roll mode.** From 200 ms/div on, new samples appear at the right and the trace moves to the left. This happens in the
 trigger modes *Auto* and *Free*; *Normal* and *Single* wait for a real event also at slow time bases. The switch *Roll
 mode* turns it on or off by hand.
 
 **Zoom window (Z).** Shows a part of the record in a second window below. Move the blue frame, turn the wheel in the
-zoom window, or mark a rectangle with Shift+drag.
+zoom window, drag in it, or mark a rectangle with Shift+drag.
 
 ## Acquisition modes
 
@@ -398,7 +448,8 @@ resolution* shows the bits gained: at 1 ms/div and one channel 24 samples become
 bits* asks for a certain number. This makes the picture finer; it does not make the scope more accurate.
 
 **Segmented memory.** *Segments* takes this many triggered records one after the other with almost no pause, then
-stops. All of them are in the [history](#history). Use it for bursts with long pauses between them.
+stops. All of them are in the [history](#history); the screen shows the last one. Use it for bursts with long pauses
+between them.
 
 **History** sets how many past records are kept, 200 by default.
 
@@ -430,7 +481,8 @@ Press **C** or choose the kind in the Cursors section:
 - **Track the trace**: two vertical lines whose level follows the trace.
 
 Drag the lines with the mouse. With **Ctrl** they snap to edges, and level cursors to base, middle, top or zero. With
-**Shift** both move together. *Bring into view* puts them back on the screen. The box can be dragged into another corner.
+**Shift** both move together. *Bring into view*, or a double click on a cursor, puts them at a quarter and three quarters of
+what the screen shows now. The box can be dragged into another corner.
 
 ![Two sines with cursors](images/manual/cursors.png)
 
@@ -442,12 +494,26 @@ a group for voltage, time, two channels or audio. *All values* measures everythi
 ![Measurements with statistics and a histogram](images/manual/measurements.png)
 
 - **Value** belongs to the newest record. **Mean, minimum, maximum, σ and count** cover all records since *Reset*.
-- **Gate** chooses the part of the record: screen, zoom window, between the cursors, or the whole record.
+- **Gate** chooses the part of the record that is measured; see below.
 - **Levels** sets the reference levels for rise time, width and delay, normally 10, 50 and 90 % between base and top.
 - **Trend and histogram** show the selected measurement over time or as a distribution. *Each cycle* takes every period
   of the newest record instead of one value per record; that shows the modulation of a PWM signal.
 - A dash means *not measurable*. The column *Note* says why, for example *clipped* or too few periods on the screen.
 - The strip below the screen shows the values too. Switch it off under *Display > Measurements*.
+
+**Gates**
+
+| Gate | Measured part |
+|---|---|
+| Screen | What the screen shows, also after a stopped record was moved, and in roll mode |
+| Zoom window | What the zoom window shows. Without a zoom window: the screen |
+| Between cursors | The part between the two time cursors |
+| Whole record | Everything that the overview strip shows |
+
+- If the screen holds fewer than ten samples, for example below 100 ns/div with two channels, or no part of the record,
+  the whole record is measured. The *Note* says so.
+- Moving the cursors or the zoom window measures again at once and starts the statistics again. Outside of the
+  record there is no value; with fewer than ten samples the note says that the values are rough.
 
 Top and base are the most frequent values of the upper and lower half of the signal, not the extremes. A square wave
 with ringing therefore has a sensible amplitude and overshoot, as long as enough of the flat parts are on the screen.
@@ -575,13 +641,15 @@ The *Key* is the name for the [command line](#command-line), scripts and SCPI.
 *Measure > Counter, voltmeter and totaliser* shows large digits.
 
 - **Voltmeter**: DC, AC, AC+DC and peak-peak of one channel, with lowest and highest reading, *Null*, and a bar that shows
-  how much of the input range is used. Coupling and filters of the channel have no influence. 8 bits are no multimeter:
-  the panel shows how large one step of the converter is.
+  how much of the input range is used. Coupling and filters of the channel have no influence. A change of probe, unit,
+  scale, offset or *Invert* starts the lowest and highest reading again and releases *Null*. 8 bits are no multimeter: the
+  panel shows how large one step of the converter is.
 - **Counter**: measures whole periods over a gate time of 0.1, 1 or 10 s, without gaps between the records. The panel
   shows how many digits are meaningful. Resolution is not accuracy: the crystal of the scope decides. If you have a
   reference frequency, *Options > Calibrate* works out the error of the crystal in ppm and stores it for this scope.
-- **Total**: counts edges since the last reset. *rpm* converts the frequency with the pulses per revolution. By default
-  the total stands still while the panel is hidden; *Options* can change that.
+- **Total**: counts edges since the last reset. *rpm* converts the frequency with the pulses per revolution. The total
+  stands still while the panel is closed or behind another tab, unless you tick *Options > Count while this panel is
+  hidden*. A minimised window does not stop it.
 
 ## Math
 
@@ -721,6 +789,7 @@ channel on. Math traces can be moved, measured, decoded, transformed and trigger
 | Function | Result |
 |---|---|
 | `delay(x, seconds)` | Shifts x to later times (negative: earlier); no result where x is unknown. |
+| `resample(x, rate, mode=1)` | x as if sampled only rate times per second, without a filter before it, so aliasing shows. Between those samples: mode 0 holds the value, 1 draws straight lines, 2 follows sin(x)/x. |
 
 **Modulation**
 
@@ -751,13 +820,16 @@ Right-click on the screen and choose *Store … as reference* for the quickest w
 
 ## Spectrum
 
-**F2** opens the spectrum (FFT) of the record. Everything on the *Peaks* page refers to the shown span.
+**F2** opens the spectrum (FFT) of the record. Everything on the *Peaks* page refers to the shown span. The spectrum is
+computed only while the panel is open and its tab is in front, or while an average or peak hold is running.
 
 ![Two tones of 19 and 20 kHz and their intermodulation products](images/manual/spectrum.png)
 
 - **Zoom** with the wheel at the pointer, drag to move, double-click for the full span. Over the level axis, the wheel
   moves the reference level and Ctrl+wheel changes the scale.
-- **Average**: *RMS average* smooths the noise, *Exponential* follows slow changes, *Peak hold* keeps the highest value.
+- **Average**: *RMS average* smooths the noise, *Exponential* follows slow changes, *Peak hold* keeps the highest value. A
+  change of channel, math, time base or acquisition settings starts them again. Unit and load can be changed at any time.
+- **Hold** freezes this display while the scope runs on.
 - **Harmonics** marks the multiples of the strongest line. The page *Quality* shows THD, THD+N, SNR, SINAD, SFDR and the
   effective number of bits.
 - **Click** on a line to put a marker on it. The readout then shows the distance to the marker.
@@ -803,7 +875,8 @@ strong lines near half the sample rate.
 
 *Analyse > Spectrogram* shows how the spectrum changes. *Over time* adds one line per record, the newest at the top. *In
 the record* divides one record into short pieces: time to the right, frequency up. Long FFT sizes separate close
-frequencies, short ones show quick changes. Try the demo signal *Frequency sweep*.
+frequencies, short ones show quick changes. Try the demo signal *Frequency sweep*. No lines are added while another tab
+covers the panel.
 
 ## Decoders
 
@@ -865,20 +938,31 @@ Without errors but with nonsense, check bit order, polarity and the ground of th
 point, with persistence. The table shows phase, ratio and correlation when both signals are sines of one frequency.
 
 *I-V curve* makes a component tester: connect the part in series with a resistor to a sine from a generator or a small
-isolated transformer, choose how the resistor is connected, and enter its value. X becomes the voltage across the part,
-Y the current through it.
+isolated transformer, choose the *Circuit*, and enter the value of the resistor. X becomes the voltage across the part, Y
+the current through it.
+
+| Circuit | Connect X (CH1) to | Connect Y (CH2) to |
+|---|---|---|
+| Resistor to ground | the source, which is the top of the part | the point between part and resistor |
+| Resistor to the source | the source, before the resistor | the point between resistor and part |
+| Y is the drop | the part | the resistor, for example with a differential probe |
+
+Both ground clips belong to the common ground, because they are connected inside the scope. Curve, circuit and resistor are
+stored in sessions and presets.
 
 ### Mask test
 
-**F4** compares every triggered waveform with limits, not only those that are drawn.
+**F4** compares every triggered waveform with limits, not only those that are drawn. Records without a trigger, which the
+trigger mode *Auto* takes between two events, and roll mode are not tested. Only in the mode *Free* is every record tested.
 
 1. Show a good waveform and press *Create from trace*. The tolerances are given in divisions. *Standard shapes* builds a
    mask for a sine, a square wave or a single pulse instead.
 2. *Edit limits* moves single points, in the plot or by typing.
-3. Choose what happens when a waveform fails: stop, beep, save the waveform (100 files per run at most).
+3. Choose what happens when a waveform fails: stop, beep, save the waveform (100 files per run at most). Stopping takes a
+   moment, so some more waveforms may be tested and counted.
 
 The panel counts tested, passed and failed waveforms and shows the smallest distance to the limits. Masks can be saved
-as files.
+as files. The present mask is also part of sessions and comes back at the next start of the program.
 
 ![A runt pulse fails the mask test](images/manual/mask.png)
 
@@ -913,7 +997,8 @@ At high frequencies the delay between voltage and current probe falsifies the re
   mask.
 
 The clock is recovered from the edges, or given as *Bit or clock rate*. *Track drift* lets it follow slow changes like a
-receiver does.
+receiver does. *Check mask* draws a hexagon in the middle of the eye and counts the samples inside it; *Width* and *Height*
+set its size. All of this is stored in sessions and presets.
 
 The edges are interpolated between samples, and the clock of the scope has jitter of its own. Nobody has measured it for
 this program. Compare with a crystal oscillator before you trust values below a few nanoseconds.
@@ -926,7 +1011,8 @@ the sound output of the PC (up to about 20 kHz), or your own generator that you 
 1. Connect the source to the input of the circuit and to CH1, the output of the circuit to CH2. The page *Wiring* shows
    a drawing. A sound output delivers no DC and only a small voltage. Never connect it to a circuit with its own voltage.
 2. Choose start, stop and number of points, and press *Run sweep*. The program sets range and time base for every point
-   and restores your settings afterwards.
+   and restores your settings afterwards. If the scope is unplugged meanwhile, the sweep ends with a message, and the points
+   that were measured stay.
 3. Read the -3 dB points, phase and gain margin below the plot, or drag the markers A and B.
 
 To remove the error of probes and channels, replace the circuit by a wire, run a sweep, press *Use as reference* and tick
@@ -940,7 +1026,10 @@ To remove the error of probes and channels, replace the circuit by a wire, run a
 kept.
 
 - Step through them, play them, or choose one in the table. The scope stops and shows the old record; measurements,
-  decoders and spectrum work on it.
+  decoders and spectrum work on it. Looking at old records does not change the statistics.
+- The newest entry is the stopped record with everything that is in the memory. The older ones follow the settings of the
+  channels, such as probe, unit, offset and *Invert*. A filter, AC coupling or GND that was on when they were taken cannot be
+  removed any more; the screen says so.
 - **Overlay** draws all records on top of each other.
 - **Search** finds records by a measured value (for example *peak-peak above 4 V*) or by the present trigger condition.
 - **Segments** takes a number of triggered records with almost no pause between them.
@@ -954,6 +1043,10 @@ The recorder (**F3**) has two pages.
 of the time base; the panel shows how much space an hour needs. 12 MS/s with two channels are 24 MB per second, or 86 GB
 per hour. Choose a slower rate if you do not need this one: set *Sample rate* by hand in the Horizontal section.
 
+- The scope has to keep running. The start therefore changes the trigger mode *Single* into *Normal* and switches segments
+  off; the status bar says so, and Ctrl+Z takes it back.
+- A yellow lamp and *Paused* mean that no samples arrive, because the scope was stopped or unplugged. *Run* continues the same
+  file, with a gap. *Stop recording* finishes it.
 - You can limit time and file size. Recording ends in any case when less than 0.5 GB are free.
 - *Gaps* counts interruptions: lost samples, a changed time base, or a disk that is too slow.
 - If the program or the PC stops in the middle, the file stays readable up to the last seconds.
@@ -966,6 +1059,9 @@ per hour. Choose a slower rate if you do not need this one: set *Sample rate* by
 - *Value* decides what is written of all values since the last row: the last, the mean, the smallest or the largest.
 - *Alarm* watches a limit, with hysteresis and delay, and can beep. Alarms get their own column.
 - *One file per day* starts a new file at midnight.
+- As for a recording, the start replaces the trigger mode *Single* and switches segments off.
+- A yellow lamp and *The new rows are empty* mean that there is nothing to measure: the scope is stopped, unplugged, or
+  waits for a trigger. The log goes on, with empty fields.
 
 The program keeps the PC awake while the scope runs. A log goes on while its panel is closed, but not when the program
 is closed.
@@ -978,9 +1074,13 @@ is closed.
 | `.s6rec` | Recording of the raw stream |
 | `.s6preset` | Exported presets |
 
-**Sessions.** Ctrl+S saves everything on the screen and in the memory, Ctrl+O opens it again. *File > Open recent* lists
-the last files. You can also drop a file on the window. The settings of the program are saved by themselves and come
-back at the next start.
+**Sessions.** Ctrl+S saves everything on the screen and in the memory, with the mask of the mask test and the place to which a
+stopped record was moved. Ctrl+O opens it again. *File > Open recent* lists the last files. You can also drop a file on
+the window. A file is shown with the settings that it contains; [Whose settings are in use](#whose-settings-are-in-use)
+says how to get back to your own, or to keep those of the file.
+
+The settings of the program are saved by themselves and come back at the next start. If they cannot be saved when you
+close the program, a message says why.
 
 **Screenshots.** F12 saves the screen as PNG and copies it to the clipboard. *File > Open file folder* shows where.
 
@@ -1003,8 +1103,9 @@ description only; no example was available to test this.
 
 **Ctrl+E** opens the export window. It has five parts: waveform, measurements, decoded data, spectrum and picture.
 
-- Choose the traces and the time range: whole record, screen, between the cursors, or typed times. While the scope runs,
-  only the part on the screen is available. Stop first to export the whole memory.
+- Choose the traces and the time range: whole record, screen, zoom window, between the cursors, or typed times. While the
+  scope runs, only the part on the screen is available. Stop first to export the whole memory.
+- Decoded data are those of the chosen time range.
 - For CSV choose separator and decimal sign as your spreadsheet expects them: many European versions of Excel want
   semicolon and comma. *Tab-separated text for Excel* opens with a double click.
 - The preview shows the first lines and the size.
@@ -1029,12 +1130,17 @@ description only; no example was available to test this.
 
 The last column applies to a range of a recording that is larger than the memory. WAV holds 16-bit numbers or floating
 point numbers; VCD and sigrok sessions can hold logic levels. *Picture* writes PNG up to 4K or SVG, in the colours of a
-theme that you choose. *Print (white)* saves ink.
+theme that you choose. *Print (white)* saves ink; persistence gets darker colours then, so that it can be read on paper.
+A spectrum can be exported only while it is computed: open the Spectrum panel and bring its tab to the front.
 
 ### PDF report
 
 **Ctrl+P** makes a report with the picture of the screen, the settings, the measurements and, if they are switched on,
 spectrum and decoded data. Enter a title, your name, the test object and notes. Paper is A4 or Letter.
+
+- The spectrum is in the report only while it is computed: open the Spectrum panel and bring its tab to the front.
+- The table of decoded data belongs to the chosen time range, which is the part that the picture shows. It has 500 rows at
+  most; export the decoded data to get all of them.
 
 ## Presets
 
@@ -1133,8 +1239,16 @@ scopestudio-cli record -o long.s6rec --duration 10min --rate 1M
 scopestudio-cli convert long.s6rec part.wav --start 1.5 --stop 2.5
 ```
 
-`--demo` uses the demo device, `--scenario "CAN bus"` one of its examples. `scopestudio-cli COMMAND --help` explains every
-command. The exit code is 0 for success, 1 for an error, 2 for wrong arguments and 3 if no trigger came.
+`--demo` uses the demo device, `--scenario "CAN bus"` one of its examples. `--start` and `--stop` choose the time range, also
+of the picture in a PDF report; the other pages of the report describe the whole record. `scopestudio-cli COMMAND --help`
+explains every command.
+
+`--settings FILE` takes the settings from a session, an exported file or a JSON file. A JSON file may hold only some
+settings, for example `{"ch1": {"probe": 10}}`; the others keep their defaults. A wrong name or value is an error, and
+nothing is changed.
+
+The exit code is 0 for success, 1 for an error, 2 for wrong arguments and 3 if no trigger came. An unknown name of a preset,
+protocol, trace or scenario is a wrong argument.
 
 The program itself also has options: `--demo`, `--theme`, `--safe-mode`, `--reset`, `--self-test FILE`.
 
@@ -1181,8 +1295,9 @@ The program sends nothing to the internet and does not look for updates.
 
 ## Demo signals
 
-*Tools > Demo signals* has ready-made examples. Each one sets the signals and the scope; Ctrl+Z brings your settings back.
-*Tools > Demo signal generator* combines your own signals.
+*Tools > Demo signals* has ready-made examples. Each one sets the signals and the scope. If a real scope is connected, the
+program asks before it releases it. Your own settings come back when you connect the scope again, see [Whose settings are in
+use](#whose-settings-are-in-use). *Tools > Demo signal generator* combines your own signals.
 
 <!-- table: scenarios, generated by docs/make_tables.py -->
 
@@ -1245,10 +1360,14 @@ The program sends nothing to the internet and does not look for updates.
 |---|---|---|
 | *No oscilloscope is connected*, LED off | No power, cable only for charging, port switched off | Original cable, another port of the PC, no hub |
 | The scope is found, but *Windows has no WinUSB driver for it* | Driver not set up, or replaced by the one from Hantek | *Help > USB driver assistant > Set up the USB driver* |
+| The program says for a long time that Windows is setting up the scope | Windows installs the driver for the second USB identity, or this driver is missing | Wait up to a minute. After that the program says what is missing |
 | It works, then Windows installs something and the scope is gone | The second USB identity has another driver | Run the driver assistant again while the scope is connected |
 | *Windows refused the signature of the driver package* | Windows for ARM, S mode, company policy | [Assign the driver by hand](#assigning-the-driver-by-hand) |
 | *In use by another program* | OpenHantek or the program from Hantek is running | Close it. Only one program can use the scope |
 | *A USB chip of the type used in the scope is connected* | The memory of the scope has lost the USB identity | This program cannot repair it. The tools of the project [Hantek6022API](https://github.com/Ho-Ro/Hantek6022API) can load the firmware and write the identity again |
+| *The driver setup is already running* | A question from Windows waits behind another window | Answer it. Do not start the setup from two windows of the program at the same time |
+| The scope does not connect by itself | It was released with *Disconnect* | Press *Connect* or *Run* |
+| Nothing happens after the PC has slept | The connection is dead, although Windows still lists the scope | Press the button once more: the first request makes the program connect again. If that does not help, unplug the scope and plug it in again |
 | The scope disappears from time to time | Loose plug, weak port, power saving | Plug it directly into the PC, switch off USB power saving in the Windows power options |
 
 ### Windows warns about the program
@@ -1270,6 +1389,7 @@ report it.
 | Thick trace | Noise of the 8-bit converter | Smaller range, *High resolution*, *Average*, low pass filter |
 | *CLIP* | Voltage above the input range | More volts per division, ×10 probe |
 | Reading wrong by a factor of 10 | Probe switch and probe factor differ | Set both to the same value |
+| Settings differ from what you left | Demo signals or a file are on display | Press *Run* or connect the scope, see [Whose settings are in use](#whose-settings-are-in-use) |
 | Rounded or peaked corners | Probe not compensated | [Probe compensation](#probe-compensation) |
 | A slow wave where a fast signal should be | Aliasing: the sample rate is too low | Faster time base, or *Peak detect*; compare at two sample rates |
 | Amplitude of a fast signal too low | Bandwidth of scope and probe (×1: only a few MHz) | ×10 probe; above 20 MHz this scope is not suited |
@@ -1304,15 +1424,41 @@ panels that you do not need, or choose a shorter record.
 **Checking the installation.** `ScopeStudio6022-cli.exe self-test report.json` tests all parts of the program without a
 scope in less than a minute.
 
+### Limits of the program
+
+The limits of the scope itself are in the chapters [Safety](#safety), [Running and triggering](#running-and-triggering),
+[Vertical](#vertical) and [Horizontal](#horizontal). These are the limits of the program:
+
+- One scope at a time, with two channels. The logic inputs of the 6022BL are not used.
+- A record has 16 million samples per channel at most. Use the [recorder](#recording-and-logging) for more.
+- The history keeps 256 MB, and no records in roll mode. Old records cannot get rid of a filter or coupling that they
+  were taken with.
+- What you change while demo signals are in use is not saved, except in a preset.
+- If the PC wakes up from sleep and Windows still lists the scope, the program finds out only at the next request that the
+  connection is dead. You may have to press a button like *Auto set* twice.
+- If the driver for the second USB identity is missing, the program reports it only after a minute, because Windows can
+  need that long to install it.
+- The driver setup is protected against a second start inside the program, but not against a second copy of the program.
+- Scripts in the installed program can import NumPy, SciPy and only a part of the standard library of Python.
+- Text files of the original program from Hantek are read by their description; no example was available.
+
 ## Untested on real hardware
 
 The program was developed without access to a physical 6022BE. The driver was checked against the source code of the
-firmware and against two software models of the chip that were written independently of each other. Therefore the
-following is **not proven**:
+firmware and against two software models of the chip that were written independently of each other.
 
+**Tested automatically**, on virtual machines with Windows Server 2022 and Windows Server 2025 (build 26100, the same
+generation as Windows 11 24H2): the installation, the installation and removal of the driver package, the self-test of the
+installed program with its demo device, and the removal of the program. On Windows Server 2022 also that Windows
+chooses WinUSB for all USB IDs, with stand-in devices that have nothing of a scope but the ID.
+
+**Not proven**:
+
+- that the program works with a physical scope at all: connecting, loading the firmware, measuring,
 - that Windows PCs receive 24 MB per second without gaps, for hours,
 - the accuracy of voltage and time on a real scope,
-- the first installation of the driver on many different PCs,
+- Windows 10 and Windows 11 as they are installed on PCs, and Windows for ARM,
+- the first installation of the driver on many different PCs, and how long Windows needs for it,
 - behaviour with damaged cables, hubs and special USB controllers.
 
 You can check it yourself:
@@ -1367,7 +1513,9 @@ change it. There is no warranty. *Help > About* shows version, licence and the v
 info* is useful for a bug report.
 
 The firmware for the scope comes from the Hantek6022API project. Knowledge about the protocol comes from OpenHantek6022,
-Hantek6022API and sigrok. All components and their licences are listed under *Help > About > Third-party components*.
+Hantek6022API and sigrok. All components and their licences are listed under *Help > About > Third-party components*. The
+packages for Windows have the complete licence texts and the addresses of the source code in the folder `licenses` of the
+program folder.
 
 Hantek is a trademark of its owner. This project is not affiliated with Hantek.
 

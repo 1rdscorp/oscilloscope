@@ -10,7 +10,7 @@ from pathlib import Path
 
 import numpy as np
 import pytest
-from PySide6.QtCore import QSettings, Qt, QUrl
+from PySide6.QtCore import QPoint, QSettings, Qt, QUrl
 from PySide6.QtGui import QColor, QFont, QImage, QPalette
 from PySide6.QtWidgets import (
     QAbstractButton,
@@ -312,6 +312,33 @@ def test_manual_has_contents_search_and_links(state, show, qtbot, manual, monkey
     window.open_at("no-such-chapter")  # must not fail
     window.open_at(help_module.SHORTCUTS_ANCHOR)
     assert window.tabs.currentIndex() == 1 and "Run or stop" in drawn_text(window.shortcuts)
+
+
+def test_manual_keeps_its_place_when_the_window_changes(state, show, manual):
+    long = "word " * 60
+    manual.write_text(
+        "# Manual\n\n" + "\n\n".join(f"## Part {i}\n\n{long}" for i in range(60)), encoding="utf-8"
+    )
+    window = show(HelpWindow(state, manual=manual))
+    browser = window.browser
+
+    def top() -> str:
+        return browser.cursorForPosition(QPoint(2, 2)).block().text()
+
+    window.resize(720, 600)
+    QApplication.processEvents()
+    window.open_at("part-30")
+    assert top() == "Part 30"
+    for width in (*range(740, 1100, 40), *range(1100, 640, -45)):
+        window.resize(width, 600 + width % 90)
+        QApplication.processEvents()
+        assert top() == "Part 30", width
+    window._render()  # as after a change of colours
+    assert top() == "Part 30"
+    browser.verticalScrollBar().setValue(0)
+    window.resize(900, 700)
+    QApplication.processEvents()
+    assert browser.verticalScrollBar().value() == 0
 
 
 def test_help_without_manual_and_window_reuse(state, qtbot, show, monkeypatch):

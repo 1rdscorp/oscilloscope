@@ -1065,10 +1065,11 @@ class MainWindow(QMainWindow):
         )
         if instrument.reconnecting:
             stop = Choice("Stop waiting", "Do not wait for this scope any longer", connector.disconnect)
+            then = "the measurement goes on" if instrument.wanted else "it is connected by itself"
             self.banner.show_message(
                 "warn",
                 "The oscilloscope was disconnected.",
-                "The last waveform stays on the screen. Plug the scope in again and the measurement goes on.",
+                f"The last waveform stays on the screen. Plug the scope in again and {then}.",
                 (stop, demo),
             )
         elif instrument.device is not None:
@@ -1114,7 +1115,8 @@ class MainWindow(QMainWindow):
 
     def _guarded(self, call: Callable[[], object]) -> None:
         """Start something on the scope; without one, look for it instead."""
-        if self.state.instrument.device is None:
+        waiting = self.state.instrument.reconnecting
+        if self.state.instrument.device is None and not waiting:
             self.connector.search()
             return
         self.keeper.back_to_live()
@@ -1122,6 +1124,9 @@ class MainWindow(QMainWindow):
             call()
         except DeviceError as error:
             self._instrument_error(error)
+        if waiting:
+            self.state.message.emit("The scope starts as soon as it is plugged in again.", 8000)
+            self._update_banner()
 
     def run(self) -> None:
         self._guarded(self.state.instrument.run)
@@ -1148,6 +1153,9 @@ class MainWindow(QMainWindow):
         self._guarded(self.state.instrument.force_trigger)
 
     def autoset(self) -> None:
+        if self.state.instrument.reconnecting:
+            self.state.message.emit("Auto set needs the scope. Plug it in again.", 8000)
+            return
         if self.state.instrument.device is None:
             self.connector.search()
             return

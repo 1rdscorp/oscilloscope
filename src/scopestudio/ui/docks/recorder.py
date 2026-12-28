@@ -38,6 +38,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from scopestudio.acquisition.planner import AcquisitionPlan
 from scopestudio.core.types import (
     CHANNELS,
     H_DIVS,
@@ -45,10 +46,11 @@ from scopestudio.core.types import (
     Frame,
     MeasurementRequest,
     RunState,
+    ScopeSettings,
     TriggerMode,
 )
 from scopestudio.core.units import format_si
-from scopestudio.device.base import DeviceError
+from scopestudio.device.base import DeviceError, ScopeDevice
 from scopestudio.dsp.measurements import REGISTRY, format_value, unit_for
 from scopestudio.instrument import AnalysisResult, Instrument
 from scopestudio.io import paths
@@ -156,6 +158,15 @@ _frame_numbers = itertools.count(1)
 _COPIED = (
     "volts_per_div", "position_div", "probe", "unit", "unit_per_volt", "unit_offset", "invert", "label",
 )  # fmt: skip
+
+
+def signal_source(instrument: Instrument) -> tuple[bool, str] | None:
+    """Tells one scope from another one and from the demo device; None if there is none."""
+    info = instrument.device_info
+    return (info.is_demo, info.serial) if info is not None else None
+
+
+OTHER_DEVICE = "Another signal source is in use now, so the {} has ended."
 
 
 def display_changes(reader: RecordingReader, t_start: float, t_stop: float) -> dict[str, Any]:
@@ -321,6 +332,10 @@ class RecordingViewer(QWidget):
         """Take over ``reader`` and show all of it."""
         self.close_file()
         self.reader = reader
+        self._show_reader(reader)
+        self.show_all()
+
+    def _show_reader(self, reader: RecordingReader) -> None:
         units = {reader.settings.channel(c).unit for c in reader.channels}
         self.plot.set_y_unit(units.pop() if len(units) == 1 else "")
         start, stop = reader.t_start, reader.t_stop
@@ -335,7 +350,15 @@ class RecordingViewer(QWidget):
         margin = 0.08 * (high - low) or 1.0
         self.window_marker.setBounds((start, stop))
         self.plot.set_home((start, stop), (low - margin, high + margin))
-        self.show_all()
+
+    def rescale(self, settings: ScopeSettings) -> None:
+        """Show the open recording with the probe factors and units of ``settings``."""
+        reader = self.reader
+        if reader is not None:
+            start, stop = self.visible_range
+            reader.rescale(settings)
+            self._show_reader(reader)
+            self.set_range(start, stop)
 
     def close_file(self) -> None:
         if self.reader is not None:
@@ -375,9 +398,13 @@ class RecordingViewer(QWidget):
         self._loader.submit(
             partial(load_view, self.reader, start - margin, stop + margin, 2 * _COLUMNS),
             self._show_view,
-            self._state.error.emit,
+            partial(self._failed, self.reader),
         )
         self.range_changed.emit(start, stop)
+
+    def _failed(self, reader: RecordingReader, error: Exception) -> None:
+        if reader is self.reader:  # else another file has been opened meanwhile
+            self._state.error.emit(error)
 
     def _show_view(self, view: View) -> None:
         if self.reader is not None:
@@ -410,6 +437,7 @@ class StreamPage(SidebarPanel):
     def __init__(self, state: AppState, parent: QWidget | None = None) -> None:
         super().__init__(state, parent)
         self._recorder: StreamRecorder | None = None
+        self._source: tuple[bool, str] | None = None  # which scope is recorded
         self._remove_tap: Callable[[], None] | None = None
         self._progress = 0, 0.0  # samples in the file, and when there were fewer the last time
         self._paused = ""  # why nothing is recorded at the moment
@@ -423,7 +451,10 @@ class StreamPage(SidebarPanel):
         self._exported.connect(lambda share: self.progress.setValue(round(100 * share)))
         for prefix in ("timebase", "ch1", "ch2", "device", "acquisition"):
             state.watch(prefix, self._show_rate, now=False)
+        for prefix in ("ch1", "ch2"):
+            state.watch(prefix, self._scaling_changed, now=False)
         state.device_changed.connect(self._show_rate)
+        state.device_changed.connect(self._device_changed)
         self._show_rate()
         self._show_controls()
 
@@ -487,6 +518,11 @@ class StreamPage(SidebarPanel):
             "Save the visible range as CSV, WAV, NumPy, MATLAB or as a shorter recording",
             self.export_range,
         )
+        self.scale_button = action_button(
+            "Use channel settings",
+            "Show the recording with the probe factor, unit, offset and inversion that CH1 and CH2 have now",
+            self.use_channel_settings,
+        )
         self.progress = QProgressBar()
         self.progress.setFixedWidth(120)
         self.progress.setSizePolicy(QSizePolicy.Policy.Fixed, QSizePolicy.Policy.Fixed)
@@ -496,8 +532,8 @@ class StreamPage(SidebarPanel):
         set_role(self.info, "dim")
         tools = FlowLayout()
         for widget in (
-            self.open_button, self.all_button, self.scope_button, self.export_button, self.progress,
-            self.cancel_button, self.info,
+            self.open_button, self.all_button, self.scope_button, self.export_button, self.scale_button,
+            self.progress, self.cancel_button, self.info,
         ):  # fmt: skip
             tools.addWidget(widget)
         for widget in (self.progress, self.cancel_button):
@@ -549,7 +585,8 @@ class StreamPage(SidebarPanel):
         except (FileError, OSError) as error:
             self.state.error.emit(error)
             return
-        self._remove_tap = instrument.engine.add_stream_tap(self._recorder.tap)
+        self._source = signal_source(instrument)
+        self._remove_tap = instrument.engine.add_stream_tap(self._tap_for(self._recorder, device))
         self._progress, self._paused = (0, time.monotonic()), ""
         self._timer.start()
         self._show_status()
@@ -560,13 +597,43 @@ class StreamPage(SidebarPanel):
         except DeviceError as error:
             self.state.error.emit(error)
 
-    def stop_recording(self) -> None:
+    def _tap_for(self, recorder: StreamRecorder, device: ScopeDevice) -> Callable[..., None]:
+        """Passes on the samples of this scope only, also after it has been unplugged and plugged in again."""
+        instrument, source = self.state.instrument, self._source
+
+        def tap(samples: np.ndarray, discontinuity: bool, plan: AcquisitionPlan) -> None:
+            nonlocal device
+            if instrument.device is not device:
+                if signal_source(instrument) != source:
+                    return
+                device = instrument.device
+            recorder.tap(samples, discontinuity, plan)
+
+        return tap
+
+    def _device_changed(self, _: object = None) -> None:
+        source = signal_source(self.state.instrument)
+        if self._recorder is not None and source is not None and source != self._source:
+            self.stop_recording(OTHER_DEVICE.format("recording"))
+
+    def _scaling_changed(self) -> None:
+        """A probe factor that is corrected while a recording is going on is right for all of it."""
+        keeper = keeper_of(self.state)
+        if self._recorder is None or keeper.file or signal_source(self.state.instrument) != self._source:
+            return
+        settings = keeper.untouched
+        if not keeper.file:  # else they are those of a file that has just been opened
+            self._recorder.follow(settings)
+
+    def stop_recording(self, reason: str = "") -> None:
         """End the recording; the file is opened as soon as it is complete."""
         recorder = self._recorder
-        if recorder is not None:
+        if recorder is not None and self._remove_tap is not None:
             self._detach()
             self.record_button.setEnabled(False)
-            threading.Thread(target=recorder.close, name="close recording", daemon=True).start()
+            threading.Thread(
+                target=recorder.close, args=(reason,), name="close recording", daemon=True
+            ).start()
 
     def _detach(self) -> None:
         if self._remove_tap is not None:
@@ -649,7 +716,7 @@ class StreamPage(SidebarPanel):
                 "Press Start recording to write every sample to the disk, or open a recording. "
                 "It may be larger than the memory of the PC.",
             )
-        for button in (self.all_button, self.scope_button, self.export_button):
+        for button in (self.all_button, self.scope_button, self.export_button, self.scale_button):
             button.setEnabled(self.viewer.reader is not None)
 
     def _show_rate(self, *_: object) -> None:
@@ -683,6 +750,15 @@ class StreamPage(SidebarPanel):
         self._show_info()
         self._show_controls()
 
+    def use_channel_settings(self) -> None:
+        self.viewer.rescale(self.state.settings)
+        self._show_info()
+        self.state.message.emit(
+            "The recording is shown with the present probe factors and units. The file has not been changed; "
+            "Export range saves a recording with them.",
+            10_000,
+        )
+
     def _show_info(self) -> None:
         reader = self.viewer.reader
         if reader is None:
@@ -693,6 +769,7 @@ class StreamPage(SidebarPanel):
         self.info.setText(
             f"{format_si(stop - start, 's', 3)} of {format_si(reader.t_stop - reader.t_start, 's', 3)}, "
             f"{count:,} samples at {format_si(reader.sample_rate, 'S/s', 3)}{gaps}"
+            + (", probe or unit changed" if reader.rescaled else "")
         )
         facts = [str(reader.path), f"Recorded {datetime.fromtimestamp(reader.created):%Y-%m-%d %H:%M:%S}"]
         self.info.setToolTip("\n".join([*facts, *filter(None, [reader.note]), *reader.warnings]))
@@ -886,6 +963,7 @@ class LogPage(SidebarPanel):
     def __init__(self, state: AppState, parent: QWidget | None = None) -> None:
         super().__init__(state, parent)
         self._log: MeasurementLogger | None = None
+        self._source: tuple[bool, str] | None = None  # which scope it is about
         self._fed = 0.0  # when the last values came
         self._last_series: dict[str, tuple[np.ndarray, np.ndarray]] = {}
         self._units: dict[str, str] = {}
@@ -898,6 +976,7 @@ class LogPage(SidebarPanel):
         self._timer.timeout.connect(self._show_status)
         # Not show_result(): a log must go on while the panel is hidden.
         state.result.connect(self._feed)
+        state.device_changed.connect(self._device_changed)
         state.watch("measurements", self._sync)
         self._show_controls()
 
@@ -1172,7 +1251,7 @@ class LogPage(SidebarPanel):
             self.state.error.emit(error)
             return
         log.start()
-        self._log = log
+        self._log, self._source = log, signal_source(self.state.instrument)
         self._last_series, self._fed = {}, time.monotonic()
         with suppress(DeviceError):  # without a device the log starts empty and waits
             self.state.instrument.run()  # also if it runs: it may be waiting for a single event
@@ -1181,7 +1260,15 @@ class LogPage(SidebarPanel):
         self._show_controls()
         self._show_selected()
 
-    def stop_log(self) -> None:
+    def _device_changed(self, _: object = None) -> None:
+        source = signal_source(self.state.instrument)
+        if self._log is None or source is None:
+            return
+        self._source = self._source or source  # the log had begun without a scope
+        if source != self._source:
+            self.stop_log(OTHER_DEVICE.format("log"))
+
+    def stop_log(self, reason: str = "") -> None:
         log = self._log
         if log is None:
             return
@@ -1198,7 +1285,7 @@ class LogPage(SidebarPanel):
         if log.error:
             self.state.error.emit(FileError(log.error, "Rows that could not be written are lost."))
         else:
-            self.state.message.emit(f"{log.rows:,} rows saved to {log.path}", 8000)
+            self.state.message.emit(f"{reason} {log.rows:,} rows saved to {log.path}".strip(), 8000)
 
     def _feed(self, result: AnalysisResult) -> None:
         """Every result, also while the panel is hidden."""
@@ -1211,7 +1298,8 @@ class LogPage(SidebarPanel):
             self._units[key] = unit
             values[key] = value.value
         self._fed = time.monotonic()
-        if self._log is not None:
+        same = signal_source(self.state.instrument) in (None, self._source)
+        if self._log is not None and same:
             self._log.update({self._titles[k]: v for k, v in values.items() if k in self._titles})
         if changed and self._log is None:
             self._show_rules()

@@ -294,6 +294,11 @@ class Instrument:
         return self.device.info if self.device else None
 
     @property
+    def wanted(self) -> bool:
+        """Somebody has started the scope and nobody has stopped it, although it may be unplugged now."""
+        return self._wanted
+
+    @property
     def reconnecting(self) -> bool:
         """The device was unplugged and is awaited."""
         return self._reconnecting is not None

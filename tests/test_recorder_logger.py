@@ -138,6 +138,40 @@ def test_round_trip(path):
         assert len(reader.trace("CH1", 0.0, 0.1, max_samples=1000, shorten=True).y) == 1000
 
 
+@pytest.mark.parametrize("crash", [False, True])
+def test_a_corrected_probe_factor_is_right_for_the_whole_recording(path, tmp_path, crash):
+    first, clock = ScopeSettings(), Clock()
+    first.ch2.label = "clock"
+    corrected = first.copy()
+    corrected.ch1.probe, corrected.ch1.invert = 10.0, True
+    corrected.ch2.unit, corrected.ch2.unit_per_volt = "A", 5.0
+    recorder = StreamRecorder(path, clock=clock, min_free_bytes=0, settings=first, flush_seconds=0.01)
+    feeder = Feeder(recorder, clock)
+    feeder.send(ramp(5000), True)
+    recorder.follow(first)  # nothing new
+    feeder.send(ramp(5000, start=5000))
+    recorder.follow(corrected)
+    feeder.send(ramp(5000, start=10_000))
+    recorder.close("The end.")
+    assert recorder.status.reason == "The end."
+    if crash:
+        path = truncated(path, path.stat().st_size - 40)
+    with RecordingReader(path) as reader:
+        assert reader.rescaled and any("changed during the recording" in text for text in reader.warnings)
+        assert reader.gaps == [] and reader.samples == 15_000 and reader.complete != crash
+        volts = (ramp(15_000)[:, 0] - 128.0) / COUNTS_PER_VOLT[1]
+        np.testing.assert_allclose(reader.trace("CH1", 0, 1).y, -10 * volts, atol=1e-5)
+        current = reader.trace("CH2", 0, 1)
+        assert (current.unit, current.label) == ("A", "clock")
+        reader.save_range(tmp_path / "part.s6rec", 0.002, 0.004)
+        reader.rescale(first)
+        np.testing.assert_allclose(reader.trace("CH1", 0, 1).y, volts, atol=1e-5)
+    with RecordingReader(tmp_path / "part.s6rec") as part:
+        assert part.settings.ch1.probe == 10.0 and part.settings.ch2.unit == "A" and not part.rescaled
+    with pytest.raises(FileError, match="closed"):
+        part.trace("CH1", 0, 1)
+
+
 def test_scaling_can_be_changed_afterwards(path):
     record(path, [(ramp(5000), True, None, 0.0)])
     with RecordingReader(path) as reader:

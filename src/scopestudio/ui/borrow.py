@@ -151,6 +151,11 @@ class _Aside:
         result.timebase.view_offset_s = 0.0
         return result
 
+    def keep_look(self, present: ScopeSettings) -> None:
+        """Take over what the user has changed for good, before something else is put on display."""
+        for path in filter(_is_look, differences(self.base, to_dict(present))):
+            _put(self.settings, path, value_at(present, path))
+
 
 class Loan:
     """Settings of the scope in the hands of a tool, see :func:`borrow_settings`."""
@@ -258,6 +263,8 @@ class SettingsKeeper(QObject):
             if first:
                 settings = self.untouched
                 self._live = _Aside(settings, self._instrument.mask, to_dict(settings))
+            else:
+                self._live.keep_look(self._instrument.settings)
             try:
                 yield
             except BaseException:

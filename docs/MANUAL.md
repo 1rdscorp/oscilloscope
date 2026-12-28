@@ -142,7 +142,7 @@ means no power or no firmware.
 
 **Unplugging.** If the cable is pulled, the program notices it within about a second, also while the scope is stopped. The
 last waveform stays on the screen and can still be examined. Plug the scope in again and the program goes on with all
-settings. *Stop waiting* in the banner ends the waiting.
+settings; *Run* or *Single* pressed in the meantime take effect then. *Stop waiting* in the banner ends the waiting.
 
 **Using the scope with another program.** *Disconnect* in the device menu or window releases it. From then on the program
 does not touch the USB port, not even when you unplug the scope and plug it in again, until you press *Connect* or *Run*
@@ -1049,6 +1049,11 @@ per hour. Choose a slower rate if you do not need this one: set *Sample rate* by
   file, with a gap. *Stop recording* finishes it.
 - You can limit time and file size. Recording ends in any case when less than 0.5 GB are free.
 - *Gaps* counts interruptions: lost samples, a changed time base, or a disk that is too slow.
+- The file holds the plain codes of the converter. If you correct the probe factor, unit, offset or inversion while a
+  recording is going on, the correction applies to **all** of it, and the line above the recording says so. After a wrong
+  probe factor that you notice too late, open the recording, set CH1 and CH2 right and press *Use channel settings*; *Export
+  range* saves a recording with them. If you move the switch on the probe instead, start a new recording.
+- When you change to another scope or to demo signals, the recording ends. So does the measurement log.
 - If the program or the PC stops in the middle, the file stays readable up to the last seconds.
 - *Open* shows a recording of any size. Drag the marked window, zoom with the wheel. *Show in scope* loads the visible
   range for measurements, decoding and spectrum; *Export range* saves it in another format.

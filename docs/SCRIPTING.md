@@ -45,6 +45,8 @@ print("Frequency:", scope.measure("freq", "CH1"), "Hz")
   in `time.sleep()` only stops when that is over. To go on after an error, write `except ScopeError:`. A bare `except:`
   also catches *Stop*, and the script ends half a second later. That is also the time that a `finally:` block has for
   cleaning up.
+* A script that computes without a pause takes processor time from the display, which then shows fewer pictures per second.
+  A short `scope.sleep(0.01)` now and then avoids that.
 * Files without a folder in their name go to *Documents/Scope Studio 6022*, and with the command line to the current
   folder.
 * A script and the window work on the same oscilloscope: you see what the script does, and you can turn a knob

@@ -162,6 +162,8 @@ def record_stream(
         while not finished.wait(0.1) and not cancelled():
             if progress is not None:
                 progress(recorder.status)
+            if instrument.running:  # else they can be those of a file that is on display
+                recorder.follow(instrument.settings)
             if instrument.device is None or time.monotonic() > stalled_after:
                 break  # unplugged, or the scope delivers much less than it should
             if not instrument.running and recorder.status.samples:
@@ -716,7 +718,7 @@ def _short_turns() -> Iterator[None]:
     with _turns:
         if not _scripts_running:
             _usual_turn = sys.getswitchinterval()
-            sys.setswitchinterval(min(_usual_turn, 0.0005))
+            sys.setswitchinterval(min(_usual_turn, 0.0001))
         _scripts_running += 1
     try:
         yield

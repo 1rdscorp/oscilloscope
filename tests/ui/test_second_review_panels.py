@@ -22,9 +22,11 @@ from scopestudio.core.types import (
 )
 from scopestudio.decoders import Annotation
 from scopestudio.device.base import DeviceDisconnected
+from scopestudio.device.demo import DemoDevice
 from scopestudio.instrument import AnalysisResult, Instrument
 from scopestudio.io import exporters, report
 from scopestudio.ui import theme
+from scopestudio.ui.borrow import keeper_of
 from scopestudio.ui.dialogs.export import ExportDialog, shown_result
 from scopestudio.ui.dialogs.report import ReportDialog
 from scopestudio.ui.docks import bode, decoder
@@ -379,6 +381,64 @@ def test_recording_goes_on_with_trigger_mode_single(state, recorder, qtbot):
     page.stop_recording()
     qtbot.waitUntil(lambda: page.viewer.reader is not None, timeout=WAIT)
     assert page.viewer.reader.t_stop > 0.5
+
+
+def test_probe_factor_is_corrected_during_a_recording(state, recorder, qtbot):
+    page = recorder.stream
+    page.start_recording()
+    qtbot.waitUntil(lambda: page._recorder.status.seconds > 0.2, timeout=WAIT)
+    state.set("ch1.probe", 10.0)
+    with keeper_of(state).looking_at_file():  # somebody opens a file: that is no correction
+        state.instrument.update("ch1.probe", 500.0)
+    keeper_of(state).back_to_live()
+    state.instrument.run()
+    seconds = page._recorder.status.seconds
+    qtbot.waitUntil(lambda: page._recorder.status.seconds > seconds + 0.2, timeout=WAIT)
+    page.stop_recording()
+    qtbot.waitUntil(lambda: page.viewer.reader is not None, timeout=WAIT)
+    reader = page.viewer.reader
+    assert reader.settings.ch1.probe == 10.0
+    trace = reader.trace("CH1", 0.0, 0.05).y
+    assert np.nanmax(trace) - np.nanmin(trace) == pytest.approx(40, rel=0.1)  # 4 V in the demo device, x10
+    assert "probe or unit changed" in page.info.text() and "changed during" in page.info.toolTip()
+
+    state.set("ch1.probe", 1.0)
+    page.viewer.set_range(0.02, 0.05)
+    page.scale_button.click()
+    trace = reader.trace("CH1", 0.0, 0.05).y
+    assert np.nanmax(trace) - np.nanmin(trace) == pytest.approx(4, rel=0.1)
+    assert page.viewer.visible_range == pytest.approx((0.02, 0.05), rel=1e-3)
+
+
+def test_another_signal_source_ends_recording_and_log(state, recorder, qtbot):
+    state.set("measurements", [MeasurementRequest("vpp", "CH1")])
+    page, log = recorder.stream, recorder.log
+    page.start_recording()
+    log.start_log()
+    qtbot.waitUntil(lambda: page._recorder.status.seconds > 0.3, timeout=WAIT)
+    messages = []
+    state.message.connect(lambda text, _: messages.append(text))
+    other = DemoDevice()
+    other.info = replace(other.info, serial="ANOTHER")
+    other.set_signal("CH1", "dc", voltage=-4.0)
+    state.instrument.connect(other)
+    state.instrument.run()
+    qtbot.waitUntil(lambda: page.viewer.reader is not None and not log.logging, timeout=WAIT)
+    assert sum("Another signal source" in text for text in messages) == 2
+    qtbot.wait(200)
+    reader = page.viewer.reader
+    assert float(np.nanmin(reader.overview("CH1", 0, reader.t_stop, 50).low)) > -3.0
+
+
+def test_errors_of_a_closed_recording_are_not_told(state, recorder, qtbot):
+    viewer, errors = recorder.stream.viewer, []
+    state.error.connect(errors.append)
+    viewer.reader = current = object()
+    viewer._failed(object(), ValueError("cannot reshape array"))
+    assert errors == []
+    viewer._failed(current, ValueError("damaged"))
+    assert len(errors) == 1
+    viewer.reader = None
 
 
 def test_recording_turns_an_armed_single_into_a_run(state, recorder, qtbot):

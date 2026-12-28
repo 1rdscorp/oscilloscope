@@ -12,6 +12,7 @@ File layout (``.s6rec``, little-endian, append-only)::
     chunk ...     48-byte header with CRC-32, then the payload
       JSON        one per acquisition set-up: rate, channels, ranges, zero and volts per count
       samples     marks | uint8 samples, channels interleaved | minimum and maximum per 256 samples
+      scaling     JSON: probe factor, unit and so on of the channels, whenever the user has changed them
       table       position of all chunks, written on closing
     trailer       offset of the table, magic
 
@@ -65,7 +66,9 @@ _FILE_HEADER = struct.Struct("<8sII")  # magic, JSON length, CRC-32 of the JSON
 _CHUNK = struct.Struct("<4sHHIIQQQII")  # magic, kind, channels, part, marks, first, samples, payload, CRCs
 _TRAILER = struct.Struct("<Q8s")
 _CHUNK_MAGIC = b"S6CK"
-_JSON, _SAMPLES, _TABLE = 1, 2, 3
+_JSON, _SAMPLES, _TABLE, _SCALING = 1, 2, 3, 4  # a reader ignores kinds that it does not know
+#: Channel settings that say what the codes of the converter mean.  They may be corrected later.
+SCALING = ("probe", "unit", "unit_per_volt", "unit_offset", "user_offset_v", "invert")
 
 _MARK = np.dtype([("index", "<u8"), ("time", "<f8"), ("lost", "<u8"), ("flags", "<u4")])
 _ROW = np.dtype(
@@ -100,6 +103,10 @@ def _part_info(plan: AcquisitionPlan, calibration: Calibration) -> dict[str, Any
         "block": plan.block,
         "scales": scales,
     }
+
+
+def _scaling_of(settings: ScopeSettings) -> dict[str, dict[str, Any]]:
+    return {c: {name: getattr(settings.channel(c), name) for name in SCALING} for c in CHANNELS}
 
 
 def _extremes(samples: np.ndarray) -> np.ndarray:
@@ -160,6 +167,10 @@ class RecordingWriter:
         self._written = 0
         self._sample_rate = float(info["sample_rate"])
         self._append(_JSON, [dump_json(info).encode()])
+
+    def rescale(self, scaling: Mapping[str, Any]) -> None:
+        """The samples have been scaled wrongly so far: these channel settings are right for all of them."""
+        self._append(_SCALING, [dump_json(scaling).encode()])
 
     def mark(self, start_time: float, lost: int, flags: int) -> None:
         """The next sample is at ``start_time`` seconds and does not follow the previous one."""
@@ -372,6 +383,9 @@ class StreamRecorder:
         self._broken = False  # a discontinuity was seen on a block that was dropped
         self._dropped_blocks = self._dropped_samples = 0
         self._state, self._reason = "recording", ""
+        self._ending = "Stopped by the user."
+        self._scaling = _scaling_of(settings) if settings else None
+        self._rescaled = False  # and that has not been written yet
         # Only the writer thread changes these.
         self._setup: Any = None
         self._samples = self._gaps = 0
@@ -406,6 +420,18 @@ class StreamRecorder:
 
     # -- any thread --------------------------------------------------------------------------
 
+    def follow(self, settings: ScopeSettings) -> None:
+        """Take over probe factor, unit and so on if the user has corrected them.
+
+        They apply to the whole recording, because the samples in the file are the plain codes of the
+        converter.
+        """
+        scaling = _scaling_of(settings)
+        with self._cond:
+            if not self._closing and self._scaling not in (None, scaling):
+                self._scaling, self._rescaled = scaling, True
+                self._cond.notify()
+
     @property
     def status(self) -> RecorderStatus:
         with self._cond:
@@ -426,9 +452,10 @@ class StreamRecorder:
     def recording(self) -> bool:
         return self._state == "recording"
 
-    def close(self) -> RecorderStatus:
+    def close(self, reason: str = "") -> RecorderStatus:
         """Write what is queued, close the file and return the final status."""
         with self._cond:
+            self._ending = reason or self._ending
             self._closing = True
             self._cond.notify()
         if threading.current_thread() is not self._thread:
@@ -492,8 +519,12 @@ class StreamRecorder:
                 if not self._queue and not self._closing:
                     self._cond.wait(self.flush_seconds / 4)
                 block = self._queue.popleft() if self._queue else None
-                if block is None and self._closing:
-                    return "Stopped by the user."
+                rescaled, self._rescaled = self._rescaled, False
+                ending = self._ending if block is None and self._closing else ""
+            if rescaled:
+                self._writer.rescale(self._scaling)
+            if ending:
+                return ending
             if block is not None:
                 position = self._writer.position
                 reason = self._store(block)
@@ -636,7 +667,8 @@ class RecordingReader:
     """Random access to a recording.  Times are seconds since its start.
 
     ``settings`` are the channel settings used for scaling, by default those that were active
-    when the recording started; assign other ones to apply a different probe, unit or filter.
+    when the recording started, with the last probe factor and unit that the user chose while it
+    was going on (``rescaled``).  Assign other ones to apply a different probe, unit or filter.
     """
 
     def __init__(self, path: str | os.PathLike[str]) -> None:
@@ -671,6 +703,7 @@ class RecordingReader:
             self.warnings.append(
                 "The recording was not closed properly; everything up to the last chunk is there."
             )
+        self.rescaled = self._apply_scaling(table)
         self.parts: list[RecordingPart] = []
         self._gap_table: list[np.ndarray] = []  # start, stop, lost, flags; burst mode makes millions
         self._dc: dict[str, float] = {}
@@ -740,6 +773,33 @@ class RecordingReader:
                 rows = rows[:index]
                 break
         return np.array(rows, _ROW)
+
+    def _apply_scaling(self, table: np.ndarray) -> bool:
+        """Use the last channel settings that were chosen while the recording was going on."""
+        for row in reversed(table[table["kind"] == _SCALING].tolist()):
+            offset, size = row[0], row[-1]
+            if self._chunk_at(offset, check_payload=True) is None:
+                continue
+            scaling = json.loads(self._bytes(offset + _CHUNK.size, size))
+            settings = to_dict(self.settings)
+            for channel in CHANNELS:
+                known = scaling.get(channel, {})
+                settings[channel.lower()].update({k: known[k] for k in SCALING if k in known})
+            self.settings = settings_from_json(settings)
+            self.warnings.append(
+                "Probe factor, unit or offset were changed during the recording. All of it is shown with "
+                "the last ones."
+            )
+            return True
+        return False
+
+    def rescale(self, settings: ScopeSettings) -> None:
+        """Show the samples with the probe factor, unit, offset and inversion of ``settings``."""
+        fresh = self.settings.copy()
+        for channel in CHANNELS:
+            for name in SCALING:
+                setattr(fresh.channel(channel), name, getattr(settings.channel(channel), name))
+        self.settings = fresh
 
     def _load_parts(self, table: np.ndarray) -> None:
         end: float | None = None
@@ -851,7 +911,9 @@ class RecordingReader:
 
     def _raw(self, part: RecordingPart, start: int, stop: int, column: int | slice) -> np.ndarray:
         start, stop = max(0, start), min(stop, part.samples)
-        channels = len(part.channels)
+        channels, data = len(part.channels), self._data  # another thread may close the file meanwhile
+        if not len(data):
+            raise FileError(f"{self.path.name} has been closed.")
         if stop <= start:
             return np.empty((0, channels), np.uint8)[:, column]
         pieces = []
@@ -861,7 +923,7 @@ class RecordingReader:
             last = int(part.chunk_first[chunk + 1]) if chunk + 1 < len(part.chunk_first) else part.samples
             count = min(stop, last) - start
             offset = int(part.chunk_offset[chunk]) + (start - first) * channels
-            pieces.append(self._data[offset : offset + count * channels].reshape(count, channels)[:, column])
+            pieces.append(data[offset : offset + count * channels].reshape(count, channels)[:, column])
             start += count
             chunk += 1
         return np.concatenate(pieces)
@@ -1156,6 +1218,7 @@ class RecordingReader:
         header = {k: v for k, v in self.header.items() if k not in ("format", "version")}
         header["created_unix"] = self.created + t_start
         header["created"] = local_time(self.created + t_start)
+        header["settings"] = to_dict(self.settings)
         writer = RecordingWriter(path, header)
         begun = 0
         try:

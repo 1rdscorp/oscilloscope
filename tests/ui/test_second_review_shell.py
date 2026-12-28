@@ -217,6 +217,17 @@ def test_demo_signals_put_the_settings_of_the_scope_aside(bench, qtbot):
         assert state.settings.ch1.probe in (1.0, 10.0) and state.settings.ch2.unit in ("V", "A")
 
 
+def test_the_look_chosen_with_a_file_stays_with_the_next_file(demo_window, qtbot, tmp_path):
+    window, state = demo_window, demo_window.state
+    open_file(window, qtbot, write_csv(tmp_path / "a.csv"))
+    state.set_many({"display.grid": "cross", "display.line_width": 3.0, "ch1.position_div": 2.0})
+    open_file(window, qtbot, write_csv(tmp_path / "b.csv"))
+    window.run()
+    display = state.settings.display
+    assert (display.grid, display.line_width) == ("cross", 3.0)
+    assert state.settings.ch1.position_div == 0.0  # that was about the file
+
+
 def test_undo_notices_a_demo_before_it_is_told(bench, qtbot):
     """Merged changes of the connecting thread can overtake the signal about the swap."""
     keeper, history = bench.keeper, bench.undo

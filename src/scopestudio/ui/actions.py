@@ -537,28 +537,13 @@ class FileCommands(QObject):
     def _read_and_show(self, path: Path, present: ScopeSettings, options: ImportOptions | None) -> Loaded:
         loaded = read_file(path, present, options)
         instrument = self._state.instrument
-        was_running = instrument.running
-        instrument.stop()
-        if was_running:
-            # The complete record of the stopped scope is still on its way and would cover the file.
-            instrument.wait_for_result(1.0)
-        for key in tuple(instrument.references):
-            if loaded.references:
-                instrument.clear_reference(key)
-        instrument.references.update(loaded.references)
-        if loaded.history:
-            instrument.engine.history.clear()
-            for frame in loaded.history:
-                instrument.engine.history.add(frame)
-        instrument.apply_settings(loaded.settings)
-        if loaded.frame is not None:
-            instrument.show_frame(loaded.frame)
+        # A file without references, such as a CSV, leaves the present ones alone.
+        references = loaded.references or dict(instrument.references)
+        instrument.show_session(loaded.settings, loaded.frame, references, loaded.history)
         return loaded
 
     def _was_opened(self, loaded: Loaded) -> None:
         self._remember(loaded.path)
-        for key in loaded.references:
-            self._state.references_changed.emit(key)
         self._state.message.emit(" ".join([f"Opened {loaded.path.name}.", *loaded.notices]), 10_000)
         self.opened.emit(loaded)
 

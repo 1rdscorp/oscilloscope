@@ -218,7 +218,8 @@ class OverviewStrip(QWidget):
             text = f"{format_compact(float(f'{span[1] - span[0]:.3g}'), 's')}"
         painter.drawText(
             QRectF(2, 0, view.left - 8, self.height()),
-            Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter,
+            # Two lines in a narrow margin: a number cut off at the left would read as another one.
+            Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter | Qt.TextFlag.TextWordWrap,
             text,
         )
 

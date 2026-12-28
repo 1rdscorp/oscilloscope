@@ -187,6 +187,7 @@ def search_events(
             {k: t.y for k, t in traces.items() if abs(t.dt - reference.dt) < 1e-6 * reference.dt},
             reference.dt,
             {k: units_per_div(k) for k in traces},
+            lsb={k: t.lsb for k, t in traces.items() if t.lsb > 0},
         )
         times = reference.t0 + find_triggers(inputs, s.trigger) * reference.dt
         if others_only:

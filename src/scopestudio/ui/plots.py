@@ -91,7 +91,7 @@ class SiAxis(pg.AxisItem):
             return []
         if self._texts is not None:
             return self._texts(values, spacing)
-        largest = max(abs(v) for v in values)
+        largest = max(spacing, *(abs(v) for v in values))  # the spacing counts if only 0 has a label
         exponent = 0
         if largest > 0 and self.unit != "%" and not self.unit.startswith(("dB", "\N{DEGREE SIGN}")):
             exponent = max(-15, min(12, 3 * math.floor(math.log10(largest) / 3 + 1e-9)))

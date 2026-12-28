@@ -1185,7 +1185,7 @@ def test_about(state, show, qtbot, monkeypatch):
     text = QApplication.clipboard().text()
     assert "Scope Studio 6022 1." in text and "DEMO6022" in text and "numpy" in text
     qtbot.mouseClick(dialog.log_button, LEFT)
-    assert opened[0].toLocalFile() == str(paths.log_dir())
+    assert Path(opened[0].toLocalFile()) == paths.log_dir()
     assert "libusb" in dialog.components.toPlainText()
     assert find_document("LICENSE") is not None
 

@@ -57,6 +57,12 @@ def _load() -> ModuleType:
             "The sound output cannot be used: the PortAudio library is missing.",
             "Install the program again, or use an external generator.",
         ) from error
+    except Exception as error:  # sounddevice.PortAudioError, which cannot be imported in this case
+        log.info("no sound output: %s", error)
+        raise AudioError(
+            "This computer has no working sound output.",
+            "Connect or switch on a sound device, or use an external generator.",
+        ) from error
     return sounddevice
 
 

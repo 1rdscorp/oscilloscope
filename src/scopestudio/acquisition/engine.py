@@ -1794,6 +1794,11 @@ class AcquisitionEngine:
         if threading.current_thread() is not self._thread and not getattr(self._reader, "active", False):
             self._thread.join(10.0)
 
+    @property
+    def in_callback(self) -> bool:
+        """The caller runs on the engine's own thread, so it must not wait for a report of the engine."""
+        return threading.current_thread() is self._thread
+
     def reprocess(self) -> Frame | None:
         """The stopped record with the present settings, or None while running or without data.
 

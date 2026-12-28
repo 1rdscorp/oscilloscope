@@ -73,4 +73,4 @@ if (Get-Command 7z -ErrorAction SilentlyContinue) { Invoke-Checked { 7z a -tzip 
 else { Compress-Archive $app $zip }
 Remove-Item (Join-Path $app 'portable.flag')
 
-Get-ChildItem $out | ForEach-Object { '{0}  {1}' -f (Get-FileHash $_ -Algorithm SHA256).Hash.ToLower(), $_.Name }
+Get-ChildItem $out | ForEach-Object { '{0}  {1}' -f (Get-FileHash $_.FullName -Algorithm SHA256).Hash.ToLower(), $_.Name }

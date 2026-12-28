@@ -96,8 +96,9 @@ def check_imports() -> str:
         importlib.import_module(name)
     try:
         importlib.import_module("sounddevice")
-    except (ImportError, OSError) as error:
-        if sys.platform == "win32":
+    except Exception as error:
+        # PortAudio refuses to start on a computer without sound, which is no fault of the installation.
+        if sys.platform == "win32" and isinstance(error, ImportError | OSError):
             raise
         return f"{len(names)} modules; no sound output for Bode plots: {error}"
     return f"{len(names)} modules"

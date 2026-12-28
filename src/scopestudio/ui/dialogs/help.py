@@ -647,7 +647,9 @@ class HelpWindow(QDialog):
         elif url.hasFragment() and url.path() in ("", MANUAL):
             self._go_to(url.fragment())
         elif self._path is not None:
-            open_path(self._path.parent / url.path())
+            target = self._path.parent / url.path()
+            page = target.with_suffix(".html")  # Windows has no program for Markdown files
+            open_path(page if target.suffix == ".md" and page.is_file() else target)
 
     # -- search ------------------------------------------------------------------------
 

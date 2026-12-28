@@ -118,6 +118,7 @@ def test_axis_labels_always_differ(qapp):
     labels = axis.tickStrings([1.0130, 1.0132, 1.0134], 1.0, 0.0002)
     assert labels == ["1.0130 V", "1.0132 V", "1.0134 V"]
     assert axis.tickStrings([-1e-3, 0.0, 1e-3], 1.0, 1e-3) == ["-1 mV", "0 mV", "1 mV"]
+    assert axis.tickStrings([0.0], 1.0, 2e-5) == ["0 µV"]
     axis.set_unit("%")
     assert axis.tickStrings([0.0, 0.5], 1.0, 0.5) == ["0.0 %", "0.5 %"]
 

@@ -216,10 +216,10 @@ def _usb_facts(
         rows.append(("Windows driver", known.driver))
     if search is not None:
         rows.append(("libusb", search.diagnosis.libusb_version or "unknown"))
-    transport = getattr(device, "_transport", None)
-    if transport is not None:
-        rows.append(("RAW_IO", "on" if transport.raw_io else "off (only Windows needs it)"))
-        if transport.serialised_reads:
+    link = getattr(device, "link", None)
+    if link is not None:
+        rows.append(("RAW_IO", "on" if link.raw_io else "off (only Windows needs it)"))
+        if link.serialised_reads:
             rows[-1] = ("RAW_IO", "off: samples may be lost at high rates, libusb 1.0.30 is needed")
     statistics = getattr(device, "statistics", None)
     if statistics is not None:

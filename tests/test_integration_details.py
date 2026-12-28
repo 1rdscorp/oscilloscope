@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 """Details that connect modules written by different people."""
 
+import sys
+
 import numpy as np
 import pytest
 
@@ -57,3 +59,19 @@ def test_no_prefix_for_relative_units():
     assert format_compact(0.5, "%") == "0.5 %"
     assert format_compact(0.5, "dB/div") == "0.5 dB/div"
     assert format_compact(0.5, "V/div") == "500 mV/div"
+
+
+@pytest.mark.parametrize("failure", [OSError("PortAudio library not found"), RuntimeError("no sound server")])
+def test_computer_without_sound(monkeypatch, failure):
+    """PortAudio starts when it is imported, and fails then on a PC without a sound system."""
+    from scopestudio import audio
+
+    class NoSound:
+        def find_spec(self, name, path=None, target=None):
+            if name == "sounddevice":
+                raise failure
+
+    monkeypatch.delitem(sys.modules, "sounddevice", raising=False)
+    monkeypatch.setattr(sys, "meta_path", [NoSound(), *sys.meta_path])
+    with pytest.raises(audio.AudioError):
+        audio.output_devices()

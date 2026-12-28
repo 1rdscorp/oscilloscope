@@ -324,3 +324,33 @@ def test_session_is_shown_completely(scope):
     assert scope.wait_idle()
     assert set(scope.references) == {"REF1"} and len(scope.engine.history) == 3
     assert scope.last.frame.seq == -5 and scope.settings.ch1.volts_per_div == 0.2
+
+
+def test_late_report_of_a_stop_does_not_cancel_a_new_single(monkeypatch):
+    """On a busy computer the engine reports a stop some time after stop() has returned."""
+    report = Instrument._on_state
+
+    def late(self, state):
+        if state is T.RunState.STOPPED:
+            time.sleep(0.15)
+        report(self, state)
+
+    monkeypatch.setattr(Instrument, "_on_state", late)
+    device = DemoDevice()
+    device.set_signal("CH1", "sine", frequency=1000.0, amplitude=2.0)
+    scope = Instrument()
+    try:
+        scope.connect(device)
+        for _ in range(3):
+            scope.run()
+            assert wait_until(lambda: scope.running)
+            scope.engine.stop()
+            scope.update_many({"trigger.mode": "normal", "trigger.level": 100.0})
+            scope.single()
+            assert scope.pending
+            time.sleep(0.3)
+            assert scope.pending
+            scope.update("trigger.level", 0.0)
+            assert wait_until(lambda: not scope.pending) and scope.last.frame.triggered
+    finally:
+        scope.close()

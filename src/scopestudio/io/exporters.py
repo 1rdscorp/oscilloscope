@@ -234,8 +234,8 @@ def describe_settings(settings: ScopeSettings) -> list[tuple[str, str]]:
         parts = [
             f"{format_compact(c.units_per_div, c.unit)}/div",
             c.coupling.value,
-            f"probe x{c.probe:g}",
-            f"position {c.position_div:+.2f} div",
+            f"probe \N{MULTIPLICATION SIGN}{c.probe:g}",
+            f"position {format_compact(c.position_div, 'div')}",
         ]
         if c.invert:
             parts.append("inverted")

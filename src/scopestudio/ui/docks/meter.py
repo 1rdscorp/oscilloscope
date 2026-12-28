@@ -104,6 +104,7 @@ class MeterReading:
     total: int = 0
     gaps: int = 0  # interruptions since the total was reset
     sampled: bool = True  # the channel is part of the stream
+    too_fast: bool = False  # for the sample rate
     burst: bool = False  # the stream consists of separate blocks
 
 
@@ -281,6 +282,7 @@ class StreamMeter:
             "step": abs(gain),
             "window": tuple(sorted((offset + gain, offset + 254 * gain))),
             "sampled": True,
+            "too_fast": counter.too_fast,
             "burst": plan.block > 0,
             "total": self._total_before + counter.total,
             "gaps": self._gaps_before + counter.gaps,
@@ -865,6 +867,8 @@ class MeterPanel(Panel):
     def _why_no_frequency(reading: MeterReading, live: bool) -> str:
         if not live:
             return "No reading yet. Press Run."
+        if reading.too_fast:
+            return "Too fast for this sample rate. Choose a higher one."
         if reading.signal:
             return "Measuring. Slow signals need at least two periods."
         return "Waiting for a signal of at least 5 ADC steps."

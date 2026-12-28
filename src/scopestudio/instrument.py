@@ -339,11 +339,19 @@ class Instrument:
 
     def _begin(self, start: str) -> None:
         self._shown = None
+        self._await_report_of_stop()
         with self._lock:
             self._start, self._wanted = start, True
             waiting = self._reconnecting is not None
         if not waiting:
             self._launch()
+
+    def _await_report_of_stop(self) -> None:
+        """Let a stop that has just happened be reported first; its report would cancel the new start."""
+        if self.engine.in_callback:
+            return
+        with self._result_ready:
+            self._result_ready.wait_for(lambda: self.engine.running or self._seen not in _RUNNING, 2.0)
 
     def _launch(self) -> None:
         if self._start == "single":
@@ -813,7 +821,8 @@ class Instrument:
         if complete and self._newest is not None:
             with self._result_ready:
                 self._completed = self._acquisition, *self._newest
-                self._result_ready.notify_all()
+        with self._result_ready:
+            self._result_ready.notify_all()
         self._emit("state", state)
 
     def _on_error(self, error: Exception) -> None:

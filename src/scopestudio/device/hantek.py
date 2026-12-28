@@ -103,6 +103,15 @@ class StreamStatistics:
     blocks: int = 0  # completed in block mode
 
 
+@dataclass(frozen=True)
+class UsbLink:
+    """How the opened scope is connected."""
+
+    high_speed: bool  # False on a USB 1.1 port or hub: only the lowest sample rates work
+    raw_io: bool  # WinUSB passes queued reads on without a pause between them
+    serialised_reads: bool  # it does not: samples may be lost at high rates
+
+
 def _round_up(value: float, step: int) -> int:
     return max(1, math.ceil(value / step)) * step
 
@@ -831,6 +840,14 @@ class Hantek6022(ScopeDevice):
     def throughput(self) -> float:
         stream = self._stream
         return stream.meter.ratio(self.backend.now()) if stream is not None and stream.alive else 0.0
+
+    @property
+    def link(self) -> UsbLink | None:
+        """None while the scope is closed."""
+        transport = self._transport
+        if transport is None:
+            return None
+        return UsbLink(transport.high_speed, transport.raw_io, transport.serialised_reads)
 
     @property
     def statistics(self) -> StreamStatistics:

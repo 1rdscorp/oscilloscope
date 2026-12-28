@@ -427,13 +427,17 @@ class ThresholdField(QWidget):
 
 
 def _measure_line(
-    traces: Mapping[str, Trace], channels: Sequence[str], thresholds: Mapping[str, float]
+    traces: Mapping[str, Trace], channels: Sequence[str], thresholds: Mapping[str, float], inverted: bool
 ) -> tuple[dict[str, float], float]:
     """Logic level of every channel, and the bit rate of the first one (nan if there is none)."""
-    levels = {c: auto_threshold(traces[c].y, traces[c].lsb)[0] for c in channels if c in traces}
+    levels = {
+        c: auto_threshold(traces[c].y, traces[c].lsb, released_high=not inverted)[0]
+        for c in channels
+        if c in traces
+    }
     baud = math.nan
     if channels and channels[0] in traces:
-        signal = to_logic(traces[channels[0]], thresholds.get(channels[0]))
+        signal = to_logic(traces[channels[0]], thresholds.get(channels[0]), released_high=not inverted)
         baud = estimate_baud(signal) if len(signal.edges) > 4 else math.nan
     return levels, baud
 
@@ -805,7 +809,13 @@ class DecoderPanel(SidebarPanel):
         channels = list(dict.fromkeys(self._wired().values()))
         if not self._line_meter.busy:
             self._line_meter.submit(
-                partial(_measure_line, dict(result.frame.traces), channels, dict(decoder.thresholds)),
+                partial(
+                    _measure_line,
+                    dict(result.frame.traces),
+                    channels,
+                    dict(decoder.thresholds),
+                    bool(decoder.options.get("inverted", False)),
+                ),
                 self._show_levels,
             )
 

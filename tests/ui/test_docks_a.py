@@ -436,8 +436,8 @@ def test_spectrum_marker_hold_and_sources(state, spectrum, qtbot):
     assert spectrum.plot._marker is None
     spectrum.hold.click()
     held = spectrum._result
-    with qtbot.waitSignal(state.result, timeout=5000):
-        pass
+    # A slow spectrum comes as a second message about the same record, so wait for another one.
+    qtbot.waitUntil(lambda: state.latest is not held, timeout=5000)
     assert spectrum._result is held
     spectrum.hold.click()
     assert spectrum._result is not held

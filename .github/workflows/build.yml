@@ -221,6 +221,12 @@ jobs:
           name: ScopeStudio6022-windows
           path: out
       - run: cd out && sha256sum * > SHA256SUMS.txt
-      - run: gh release create "$GITHUB_REF_NAME" out/* --verify-tag --generate-notes --title "Scope Studio 6022 $GITHUB_REF_NAME"
+      # The tag exists already if somebody has published the release on the website; it gets its files here.
+      - run: |
+          if gh release view "$GITHUB_REF_NAME" > /dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" out/* --clobber
+          else
+            gh release create "$GITHUB_REF_NAME" out/* --verify-tag --generate-notes --title "Scope Studio 6022 $GITHUB_REF_NAME"
+          fi
         env:
           GH_TOKEN: ${{ github.token }}

@@ -258,4 +258,4 @@ python docs\make_html.py --output dist\ScopeStudio6022\docs
 which needs nothing but Python and has to run after `docs` was copied. The HTML files are not in the repository.
 
 The workflow `.github/workflows/build.yml` tests on Linux and Windows, builds the packages, installs them silently,
-checks the driver package, runs the self-test of the installed program and uninstalls it. A tag `v…` makes a release.
+checks the driver package, runs the self-test of the installed program and uninstalls it. A tag `v…` makes a release, also one that was published on the website: the build adds its files to it.

@@ -4,6 +4,7 @@
 Writes ``film.mkv``, one picture per step, and ``steps.json`` with the time of every step.
 """
 
+import contextlib
 import ctypes
 import json
 import subprocess
@@ -84,8 +85,16 @@ mode.size = ctypes.sizeof(DEVMODE)
 mode.w, mode.h, mode.fields = 1920, 1080, 0x80000 | 0x100000
 print("resolution:", ctypes.windll.user32.ChangeDisplaySettingsW(ctypes.byref(mode), 0), pyautogui.size())
 time.sleep(2)
+# Larger text: 0x9F is the slider "Scale" of the display settings, in steps above the recommended one.
+for steps_up in (3, 2, 1):
+    if ctypes.windll.user32.SystemParametersInfoW(0x009F, steps_up, None, 1):
+        break
+time.sleep(4)
+print("scaled up by", steps_up, "dpi", ctypes.windll.user32.GetDpiForSystem())
 for window in desktop.windows(visible_only=True):
     print("open:", repr(window.window_text()), window.class_name(), window.rectangle())
+    if window.window_text() == "System Properties":  # a note about the paging file of the build machine
+        window.close()
 subprocess.run(["taskkill", "/f", "/im", "ServerManager.exe"], capture_output=True)
 ctypes.windll.shell32.ShellExecuteW(
     None, "open", "powershell", "-c (New-Object -ComObject Shell.Application).MinimizeAll()", None, 0
@@ -105,7 +114,7 @@ try:
     step("desktop", 2)
     subprocess.Popen(["explorer.exe", str(setup.parent)])
     folder = wait_window(".*" + setup.parent.name + ".*")
-    folder.move_window(260, 120, 1400, 780)
+    folder.move_window(180, 90, 1560, 860)
     step("folder", 3)
     from pywinauto import Desktop as UiDesktop
 
@@ -127,7 +136,7 @@ try:
         folder.close()
     except Exception as error:
         print("folder:", error)
-    step("license", 2)
+    step("license", 3)
     click(button(wizard, "I accept the agreement"), dx=9, name="accept")
     step("accepted", 1)
     for page in range(6):
@@ -137,7 +146,7 @@ try:
             install = button(wizard, "Install")
         except LookupError:
             click(button(wizard, "Next"), name=f"next {page}")
-            step(f"page{page}", 1.5)
+            step(f"page{page}", 3)
             continue
         step("ready", 1)
         click(install, name="install")
@@ -155,7 +164,24 @@ try:
     click(finish, name="finish")
     program = wait_window("(Scope Studio 6022|Welcome).*", 60)
     say("program", program.window_text(), program.rectangle())
+    move(960, 980)
     step("started", 6)
+    welcome = wait_window("Welcome.*", 30)
+    from pywinauto import Desktop as UiDesktop
+
+    seen = UiDesktop(backend="uia").window(handle=welcome.handle).descendants()
+    for control in seen:
+        say(control.element_info.control_type, repr(control.window_text()[:60]), control.rectangle())
+    for name in ("Connect the scope", "Demo mode"):
+        with contextlib.suppress(StopIteration):
+            found = next(
+                c for c in seen if name in c.window_text() and c.element_info.control_type == "Button"
+            )
+            area = found.rectangle()
+            move((area.left + area.right) // 2, (area.top + area.bottom) // 2)
+            step("over " + name.split()[0], 2)
+    click(found, name="demo mode")
+    step("demo", 10)
     for window in desktop.windows(visible_only=True):
         say("open:", repr(window.window_text()), window.class_name(), window.rectangle())
     step("started_later", 6)

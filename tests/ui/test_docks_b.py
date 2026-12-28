@@ -441,9 +441,10 @@ def test_export_events(uart, state, qtbot, chosen_file):
         timeout=WAIT,
     )
     with qtbot.waitSignal(state.message, timeout=WAIT):
+        shown = uart.model.rowCount()  # may grow later, when the complete record of the stopped scope arrives
         uart.export_button.click()
     lines = path.read_text("utf-8-sig").splitlines()
-    assert lines[0].startswith("Decoder,Start (s)") and len(lines) == 1 + uart.model.rowCount()
+    assert lines[0].startswith("Decoder,Start (s)") and len(lines) == 1 + shown
 
 
 def test_a_hundred_thousand_events(state, show, qtbot):

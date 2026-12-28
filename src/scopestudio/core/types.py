@@ -220,6 +220,9 @@ class TimebaseSettings:
     sample_rate: float = 0.0  # 0 = automatic
     record_length: int = 0  # samples per channel, 0 = automatic (fits the screen)
     roll: str = "auto"  # auto (roll at >= 200 ms/div) | on | off
+    #: How far the screen has been moved along a stopped record, in seconds; 0 = around the trigger.
+    #: The next acquisition sets it back.
+    view_offset_s: float = 0.0
     zoom_enabled: bool = False
     zoom_center: float = 0.0  # seconds relative to trigger
     zoom_seconds_per_div: float = 1e-4
@@ -346,6 +349,8 @@ class MaskSettings:
 class XySettings:
     x: str = "CH1"
     y: str = "CH2"
+    component_test: bool = False  # Y is the voltage across a series resistor: show a current
+    series_ohm: float = 1000.0
 
 
 @dataclass

@@ -436,7 +436,7 @@ class Tiles(QWidget):
         super().__init__()
         row = QHBoxLayout(self)
         row.setContentsMargins(0, 0, 0, 0)
-        row.setSpacing(2)
+        row.setSpacing(1)
         self._group = QButtonGroup(self)
         self.buttons: dict[str, QToolButton] = {}
         for key, (caption, tooltip) in items.items():
@@ -466,7 +466,7 @@ class Card(QFrame):
         super().__init__()
         self.setObjectName("card")
         self.column = QVBoxLayout(self)
-        self.column.setContentsMargins(8, 8, 8, 8)
+        self.column.setContentsMargins(6, 8, 6, 8)
         self.column.setSpacing(6)
         theme.notifier.changed.connect(self._restyle)
         self._restyle(theme.current())

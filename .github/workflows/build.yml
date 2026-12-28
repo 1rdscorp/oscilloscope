@@ -52,14 +52,17 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v7
-      - name: Install the driver package twice, as an update does
+      - name: Install the driver package
         shell: powershell
         run: |
+          powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File packaging\windows\driver\scope-driver.ps1 -Action Install
+          if ($LASTEXITCODE -ne 0) { throw "exit code $LASTEXITCODE" }
+      - name: Install it again as an update, with the module path of PowerShell 7
+        shell: pwsh
+        run: |
           $script = 'packaging\windows\driver\scope-driver.ps1'
-          foreach ($round in 1, 2) {
-            powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $script -Action Install
-            if ($LASTEXITCODE -ne 0) { throw "install, round ${round}: exit code $LASTEXITCODE" }
-          }
+          powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $script -Action Install
+          if ($LASTEXITCODE -ne 0) { throw "exit code $LASTEXITCODE" }
           $s = powershell -NoProfile -ExecutionPolicy Bypass -File $script -Action Status | ConvertFrom-Json
           $s | ConvertTo-Json -Depth 4
           if (@($s.OurPackages).Count -ne 1) { throw 'expected exactly one driver package' }

@@ -27,6 +27,11 @@ param(
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
 
+# Only modules that belong to Windows: this runs elevated, and the inherited path may name folders the user can
+# write to, or those of PowerShell 7, whose modules leave Windows PowerShell without its Cert: drive.
+$env:PSModulePath = "$env:SystemRoot\System32\WindowsPowerShell\v1.0\Modules"
+Import-Module Microsoft.PowerShell.Security, Microsoft.PowerShell.Utility, Microsoft.PowerShell.Management
+
 # Windows PowerShell 5.1 does not know $PSScriptRoot in the default values of parameters.
 if (-not $InfPath) { $InfPath = Join-Path $PSScriptRoot 'scopestudio6022.inf' }
 # Next to this script, i.e. below Program Files, where only administrators can write.

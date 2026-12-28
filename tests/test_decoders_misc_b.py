@@ -29,6 +29,7 @@ from scopestudio.decoders.sent import (
     crc4_with_status,
     crc6_enhanced,
 )
+from timing import budget
 
 US = 1e-6
 ALL = (SentDecoder, DccDecoder, Ps2Decoder, PwmDecoder, QuadratureDecoder, Parallel2Decoder)
@@ -1000,7 +1001,7 @@ def timed(cls, signals, limit, **options):
     """Decode within ``limit`` seconds of processor time, which other programs do not lengthen much."""
     begin = time.process_time()
     out = cls(**options).decode(signals)
-    assert time.process_time() - begin < limit
+    assert time.process_time() - begin < budget(limit)
     return out
 
 

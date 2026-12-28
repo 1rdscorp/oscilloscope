@@ -1346,6 +1346,17 @@ def test_safe_mode_touches_nothing(state, make_window):
     assert StateStore().load().settings.ch1.volts_per_div == 5.0
 
 
+def test_an_older_snapshot_never_replaces_a_newer_one(window, monkeypatch):
+    """The program closes while the thread of the automatic saving is still at work."""
+    written = []
+    monkeypatch.setattr(main_window, "_write_state", written.append)
+    late = next(window._snapshots)
+    assert window.save() is None and len(written) == 1
+    window._write(late, None)
+    assert len(written) == 1
+    assert window.save() is None and len(written) == 2
+
+
 def test_settings_are_saved_while_working(window, state, monkeypatch, qtbot):
     window._save_timer.setInterval(10)
     state.set("ch2.volts_per_div", 0.05)

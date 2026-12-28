@@ -30,7 +30,7 @@ from scopestudio.core.types import (
 )
 from scopestudio.decoders.base import Annotation
 from scopestudio.dsp.spectrum import UNITS, WINDOWS, compute_spectrum, quality
-from scopestudio.io import paths, report
+from scopestudio.io import paths, presets, report
 from scopestudio.io.exporters import MeasurementRow
 from scopestudio.io.paths import FileError
 from scopestudio.io.presets import BUILTIN, Preset, PresetStore, StateStore
@@ -533,6 +533,28 @@ def test_save_and_restore(state):
     assert loaded.settings.ch1.probe == 10.0
     assert loaded.extra == {"window": "abc", "recent": ["µ.s6022"]}
     assert loaded.saved > 1.7e9
+
+
+@pytest.mark.parametrize("locked_for", [2, 1000])
+def test_a_file_that_cannot_be_read_is_not_damaged(state, monkeypatch, locked_for):
+    """A virus scanner holds a new file for a moment."""
+    state.save(with_probe(1.0))
+    state.save(with_probe(10.0))
+    real, attempts = presets._read_json, []
+
+    def read(path):
+        if path == state.path:
+            attempts.append(path)
+            if len(attempts) <= locked_for:
+                raise FileError("state.json is used by another program.")
+        return real(path)
+
+    monkeypatch.setattr(presets, "_read_json", read)
+    loaded = state.load()
+    assert (loaded.source, loaded.settings.ch1.probe) == (
+        ("file", 10.0) if locked_for == 2 else ("backup", 1.0)
+    )
+    assert state.path.exists() and not state.damaged.exists()
 
 
 @pytest.mark.parametrize("damage", [b"", b"{", b"\x00" * 5000, b"[1, 2]", b'{"format": "x"}', b"\xff\xfe{}"])

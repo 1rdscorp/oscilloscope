@@ -573,40 +573,58 @@ class StateStore:
             indent=1,
         )
         make_dir(self.directory)
-        previous = self._read(self.path)
-        if previous is not None:
-            write_text(self.backup, previous[1])
+        try:
+            _, previous = self._read(self.path)
+        except (FileError, ValueError):
+            previous = ""  # there is none, or none worth keeping
+        if previous:
+            write_text(self.backup, previous)
         write_text(self.path, text)
 
     def load(self) -> SavedState:
         for path, source in ((self.path, "file"), (self.backup, "backup")):
-            found = self._read(path)
-            if found is not None:
-                data, _ = found
-                extra, saved = data.get("extra"), data.get("saved_unix")
-                return SavedState(
-                    settings_from_json(data.get("settings")),
-                    extra if isinstance(extra, dict) else {},
-                    float(saved) if isinstance(saved, (int, float)) else 0.0,
-                    source,
-                )
-            if source == "file" and path.exists():
-                log.warning("%s is damaged; the backup is used", path)
-                try:
-                    os.replace(path, self.damaged)
-                except OSError as error:
-                    log.warning("the damaged state cannot be set aside: %s", error)
+            try:
+                data, _ = self._read_patiently(path)
+            except (
+                FileError
+            ) as error:  # it is missing or cannot be read, which says nothing about its content
+                log.debug("no saved state: %s", error)
+                continue
+            except ValueError:
+                if source == "file":
+                    log.warning("%s is damaged; the backup is used", path)
+                    try:
+                        os.replace(path, self.damaged)
+                    except OSError as error:
+                        log.warning("the damaged state cannot be set aside: %s", error)
+                continue
+            extra, saved = data.get("extra"), data.get("saved_unix")
+            return SavedState(
+                settings_from_json(data.get("settings")),
+                extra if isinstance(extra, dict) else {},
+                float(saved) if isinstance(saved, (int, float)) else 0.0,
+                source,
+            )
         return SavedState()
 
+    def _read_patiently(self, path: Path) -> tuple[dict[str, Any], str]:
+        """Like :meth:`_read`, but a virus scanner may hold the file for a moment."""
+        for _ in range(4):
+            try:
+                return self._read(path)
+            except FileError:
+                if not path.exists():
+                    raise
+                time.sleep(0.05)
+        return self._read(path)
+
     @staticmethod
-    def _read(path: Path) -> tuple[dict[str, Any], str] | None:
-        """Content of a valid state file as (JSON, text), else None."""
-        try:
-            data = _read_json(path)
-        except FileError:
-            return None
-        except ValueError:
-            return None
+    def _read(path: Path) -> tuple[dict[str, Any], str]:
+        """Content of a state file as (JSON, text).
+
+        Raises FileError if it is missing or cannot be read, and ValueError if it is damaged.
+        """
+        data = _read_json(path)
         if not isinstance(data, dict) or data.get("format") != _STATE_FORMAT:
-            return None
+            raise ValueError("no state file")
         return data, dump_json(data, indent=1)

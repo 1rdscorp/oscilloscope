@@ -8,8 +8,10 @@ prevent the start: damaged settings, layouts and positions are replaced by defau
 from __future__ import annotations
 
 import importlib
+import itertools
 import logging
 import queue
+import threading
 import time
 import traceback
 from collections.abc import Callable, Iterable
@@ -955,6 +957,9 @@ class MainWindow(QMainWindow):
         self._save_timer.setSingleShot(True)
         self._save_timer.setInterval(self.AUTOSAVE_MS)
         self._save_timer.timeout.connect(self._autosave)
+        self._write_lock = threading.Lock()
+        self._snapshots = itertools.count(1)  # numbers of what is to be written, in the order of its age
+        self._written = 0
         self._started_timer = QTimer(self)
         self._started_timer.setSingleShot(True)
         self._started_timer.timeout.connect(lambda: s.preferences.remove(self._STARTING))
@@ -1601,10 +1606,17 @@ class MainWindow(QMainWindow):
         # The window is on the screen and still alive: the layout is good.
         self._started_timer.start(1500)
 
+    def _write(self, number: int, own: OwnState) -> None:
+        """Save ``own``, unless something newer has been saved by another thread meanwhile."""
+        with self._write_lock:
+            if number > self._written:
+                _write_state(own)
+                self._written = number
+
     def _autosave(self) -> None:
-        own = self.keeper.own
+        number, own = next(self._snapshots), self.keeper.own
         self.state.run_in_background(
-            lambda: _write_state(own),
+            lambda: self._write(number, own),
             lambda _: None,
             lambda error: self.state.message.emit(f"The settings were not saved: {error}", 8000),
             owner=self,
@@ -1616,7 +1628,7 @@ class MainWindow(QMainWindow):
             return None
         preferences, problem = self.state.preferences, None
         try:
-            _write_state(self.keeper.own)
+            self._write(next(self._snapshots), self.keeper.own)
         except Exception as error:
             log.warning("the state was not saved: %s", error)
             problem = error

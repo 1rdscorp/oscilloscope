@@ -447,8 +447,8 @@ def test_a_loan_outlives_a_look_at_a_file(demo_window, qtbot, delay):
         state.instrument.run()  # the tool takes its next record
         loan.change({"timebase.seconds_per_div": 0.02, "trigger.mode": "free"})
         assert T.to_dict(keeper.own.settings) == before
-    qtbot.waitUntil(lambda: T.to_dict(state.settings) == before, timeout=3000)
-    assert not keeper.file
+    qtbot.waitUntil(lambda: not keeper.file, timeout=3000)
+    assert T.to_dict(state.settings) == before
 
 
 def test_midi_does_not_confuse_the_tools(state, qtbot, scenario):

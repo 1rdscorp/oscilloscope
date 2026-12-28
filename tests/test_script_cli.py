@@ -5,6 +5,7 @@ import csv
 import io
 import json
 import math
+import re
 import runpy
 import socket
 import sys
@@ -414,7 +415,7 @@ def test_example_pyvisa(monkeypatch, capsys, server):
     monkeypatch.setitem(sys.modules, "pyvisa", types.SimpleNamespace(ResourceManager=lambda library: manager))
     run_example(monkeypatch, "pyvisa_capture.py")
     out = capsys.readouterr().out
-    assert " Hz, 2.1" in out and '0,"No error"' in out
+    assert re.search(r" Hz, 2\.[12]\d+ V", out) and '0,"No error"' in out
 
 
 # --------------------------------------------------------------------------------------

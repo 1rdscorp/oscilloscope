@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import argparse
 import faulthandler
+import gc
 import logging
 import logging.handlers
 import platform
@@ -21,7 +22,7 @@ from pathlib import Path
 from types import TracebackType
 from typing import IO, Any
 
-from PySide6.QtCore import QObject, QSettings, Qt, Signal, qInstallMessageHandler, qVersion
+from PySide6.QtCore import QObject, QSettings, Qt, QTimer, Signal, qInstallMessageHandler, qVersion
 from PySide6.QtGui import QGuiApplication, QIcon
 from PySide6.QtWidgets import (
     QApplication,
@@ -319,6 +320,37 @@ def forget_everything() -> None:
             log.info("%s was reset; the old file is %s.old", name, name)
 
 
+class Housekeeper(QObject):
+    """Destroys objects that refer to each other and that nobody needs any more, on the GUI thread only.
+
+    Python does this by itself, but on any thread that happens to create an object.  If a forgotten widget
+    is among them, a worker thread destroys it: it holds a lock of Qt and waits for the interpreter, while
+    the GUI thread has the interpreter and waits for that lock.  The program then stands still for good.
+    """
+
+    INTERVAL_MS = 100
+    SETTLED_MS = 5000  # after the start
+    LIMITS = 2000, 10, 10  # as in Python: new objects, then rounds of the younger generation
+
+    def __init__(self, parent: QObject) -> None:
+        super().__init__(parent)
+        gc.disable()
+        self._timer = QTimer(self)
+        self._timer.timeout.connect(self.tidy_up)
+        self._timer.start(self.INTERVAL_MS)
+        QTimer.singleShot(self.SETTLED_MS, self, self._settle)
+
+    def tidy_up(self) -> None:
+        young, middle, old = (n > limit for n, limit in zip(gc.get_count(), self.LIMITS, strict=True))
+        if young:
+            gc.collect((2 if old else 1) if middle else 0)
+
+    def _settle(self) -> None:
+        """Do not search the program itself again every time: that would stop the display for 0.1 s."""
+        gc.collect()
+        gc.freeze()
+
+
 def create_application(argv: Sequence[str]) -> QApplication:
     """The QApplication with name, icon, font scaling and the default theme."""
     existing = QApplication.instance()
@@ -334,6 +366,7 @@ def create_application(argv: Sequence[str]) -> QApplication:
     app.setDesktopFileName(APP_ID.lower())
     app.setWindowIcon(QIcon(str(theme.RESOURCES / "icon.svg")))
     theme.apply(app, "dark")
+    Housekeeper(app)
     return app
 
 

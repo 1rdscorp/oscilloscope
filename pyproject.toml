@@ -42,6 +42,7 @@ scopestudio = ["device/firmware/*", "ui/resources/*", "ui/resources/**/*"]
 testpaths = ["tests"]
 pythonpath = ["src"]
 addopts = "-q"
+faulthandler_timeout = 120  # a test that hangs shows where
 qt_api = "pyside6"
 
 [tool.ruff]

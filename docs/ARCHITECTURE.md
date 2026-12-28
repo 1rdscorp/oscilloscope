@@ -74,6 +74,8 @@ GUI thread                queued Qt signal, draws the newest result
   replaced, never queued without limit.
 * The GUI thread never touches USB and never runs signal processing. Slow work goes through `AppState.run_in_background`.
 * Callbacks of the engine run in order on the engine thread, without a lock held. They may call any method of the engine.
+* Only the GUI thread destroys widgets. Python would clean up forgotten objects on any thread, which can block the program
+  for good; `Housekeeper` in `ui/app.py` switches that off and does it with a timer. `tests/conftest.py` does the same.
 * After a stop, and while the scope waits for a trigger, the raw record on display is processed again whenever a setting
   changes (`reprocess`). Older records and files are rescaled from their traces. Only input range, sample rate and number of
   channels need new samples.
@@ -258,4 +260,5 @@ python docs\make_html.py --output dist\ScopeStudio6022\docs
 which needs nothing but Python and has to run after `docs` was copied. The HTML files are not in the repository.
 
 The workflow `.github/workflows/build.yml` tests on Linux and Windows, builds the packages, installs them silently,
-checks the driver package, runs the self-test of the installed program and uninstalls it. A tag `v…` makes a release, also one that was published on the website: the build adds its files to it.
+checks the driver package, runs the self-test of the installed program and uninstalls it. A tag `v…`
+makes a release. If it was published on the website, the build adds its files to it.

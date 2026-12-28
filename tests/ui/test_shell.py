@@ -2,6 +2,7 @@
 """The main window and everything around it, driven like a user would do it."""
 
 import dataclasses
+import gc
 import logging
 import sys
 import threading
@@ -10,7 +11,19 @@ from functools import partial
 
 import numpy as np
 import pytest
-from PySide6.QtCore import QByteArray, QEvent, QMimeData, QPoint, QPointF, QSettings, Qt, QTimer, QUrl, Signal
+from PySide6.QtCore import (
+    QByteArray,
+    QEvent,
+    QMimeData,
+    QObject,
+    QPoint,
+    QPointF,
+    QSettings,
+    Qt,
+    QTimer,
+    QUrl,
+    Signal,
+)
 from PySide6.QtGui import QDropEvent, QGuiApplication, QImage, QKeySequence, QWheelEvent
 from PySide6.QtWidgets import (
     QAbstractButton,
@@ -1371,6 +1384,38 @@ def test_settings_are_saved_while_working(window, state, monkeypatch, qtbot):
     window._save_timer.setInterval(10)
     state.set("ch2.volts_per_div", 0.05)
     qtbot.waitUntil(lambda: StateStore().load().settings.ch2.volts_per_div == 0.05, timeout=3000)
+
+
+def test_forgotten_objects_are_destroyed_on_the_gui_thread(qapp, qtbot, monkeypatch):
+    """A worker thread that destroys a widget can block the whole program for good."""
+    monkeypatch.setattr(app_module.Housekeeper, "INTERVAL_MS", 5)
+    monkeypatch.setattr(app_module.Housekeeper, "_settle", lambda self: None)  # the tests are not settled
+    gui, where, ending = threading.get_ident(), [], threading.Event()
+
+    class Witness:
+        def __del__(self):
+            where.append(threading.get_ident())
+
+    def work():
+        while not ending.is_set():
+            _ = [{} for _ in range(500)]
+
+    keeper = app_module.Housekeeper(qapp)
+    assert not gc.isenabled()
+    thread = threading.Thread(target=work)
+    thread.start()
+    try:
+        for _ in range(40):
+            for _ in range(200):
+                forgotten = QObject()
+                forgotten.itself, forgotten.witness = forgotten, Witness()
+            qtbot.wait(10)
+        qtbot.waitUntil(lambda: len(where) > 2000, timeout=3000)
+    finally:
+        ending.set()
+        thread.join()
+        keeper.deleteLater()
+    assert set(where) == {gui}
 
 
 def test_command_line(tmp_path, capsys):

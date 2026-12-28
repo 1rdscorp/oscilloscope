@@ -182,7 +182,8 @@ jobs:
             }
           } | Sort-Object Seconds -Descending | Select-Object -First 5 | ForEach-Object { '{0,8:f1} s  {1}' -f $_.Seconds, $_.Line }
           for ($i = 0; $i -lt 30 -and (Test-Path "$env:APPDIR\ScopeStudio6022.exe"); $i++) { Start-Sleep 1 }
-          Get-ChildItem $env:APPDIR -Recurse -ErrorAction SilentlyContinue | Select-Object -First 20 FullName
+          # Without the folder, -Recurse would search all of "Program Files" for its name.
+          if (Test-Path $env:APPDIR) { Get-ChildItem $env:APPDIR -Recurse | Select-Object -First 20 FullName }
           if (Test-Path "$env:APPDIR\ScopeStudio6022.exe") { throw 'program files left' }
           foreach ($store in 'Root','TrustedPublisher','My','CA') {
             if (Get-ChildItem Cert:\LocalMachine\$store | Where-Object Subject -like '*Scope Studio 6022*') { throw "certificate left in $store" }

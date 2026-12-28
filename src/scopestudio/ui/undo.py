@@ -91,17 +91,23 @@ class UndoHistory(QObject):
 
     def _swapped(self, swap: Swap) -> None:
         if swap.kind == "demo":
-            self._aside, self._done, self._undone = (self._done, self._undone), [], []
+            self._put_aside()
         elif swap.kind == "scope" and self._aside is not None:
             (self._done, self._undone), self._aside = self._aside, None
             self._known = _comparable(swap.settings)
         self.changed.emit()
+
+    def _put_aside(self) -> None:
+        if self._aside is None:
+            self._aside, self._done, self._undone = (self._done, self._undone), [], []
 
     def _record(self, _paths: object) -> None:
         now = _comparable(self._keeper.untouched)
         changes = differences(self._known, now)
         if not changes:  # nothing new, or the result of our own undo
             return
+        if self._keeper.demo:  # the first settings of the demo can be here before the news of the swap
+            self._put_aside()
         moment = self._clock()
         last = self._done[-1] if self._done else None
         if (

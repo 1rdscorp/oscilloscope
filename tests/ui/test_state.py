@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
 import threading
+import time
 
-from PySide6.QtCore import Qt, QThread
+from PySide6.QtCore import Qt, QThread, QTimer
 from PySide6.QtWidgets import QCheckBox, QLineEdit, QVBoxLayout, QWidget
 
 from scopestudio.core.types import Coupling, RunState
@@ -44,6 +45,57 @@ def test_changes_from_other_threads_reach_widgets(state, qtbot):
     threading.Thread(target=lambda: state.instrument.update("trigger.level", 0.25)).start()
     qtbot.waitUntil(lambda: bool(calls), timeout=2000)
     assert calls == [state.thread()]
+
+
+def test_a_flood_of_changes_does_not_freeze_the_window(state, qtbot):
+    """As from ``while True: scope.set(...)`` in a script, with panels that need time for every change."""
+    shown, beats, ending = [], [], threading.Event()
+
+    def show():
+        shown.append(state.get("trigger.level"))
+        time.sleep(0.005)
+
+    def script():
+        n = 0
+        while not ending.is_set():
+            n += 1
+            state.instrument.update("trigger.level", n % 100 / 100)
+        state.instrument.update("trigger.level", 2.0)
+
+    state.watch("trigger", show, now=False)
+    clock = QTimer()
+    clock.timeout.connect(lambda: beats.append(time.perf_counter()))
+    clock.start(5)
+    thread = threading.Thread(target=script)
+    thread.start()
+    try:
+        qtbot.waitUntil(lambda: len(beats) > 40, timeout=5000)
+    finally:
+        ending.set()
+        thread.join()
+    qtbot.waitUntil(lambda: shown[-1] == 2.0, timeout=1000)  # the last change is not lost
+    assert len(shown) > 3
+
+
+def test_changes_are_told_before_what_happened_after_them(state, qtbot):
+    heard = []
+    state.settings_changed.connect(lambda paths: heard.append(sorted(paths)))
+    state.references_changed.connect(heard.append)
+
+    def work():
+        for path, value in (("trigger.level", 0.1), ("ch1.probe", 10), ("ch2.invert", True)):
+            state.instrument.update(path, value)
+        state.instrument._emit("references", "REF1")
+        state.instrument.update("trigger.level", 0.2)
+
+    thread = threading.Thread(target=work)
+    thread.start()
+    thread.join()
+    qtbot.waitUntil(lambda: "REF1" in heard, timeout=1000)
+    qtbot.wait(50)
+    before = {path for paths in heard[: heard.index("REF1")] for path in paths}
+    assert before == {"trigger.level", "ch1.probe", "ch2.invert"}
+    assert len(heard) <= 3  # several changes in one message
 
 
 def test_rejected_values_restore_the_widget(state, qtbot):

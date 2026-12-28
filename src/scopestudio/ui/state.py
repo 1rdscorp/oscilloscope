@@ -21,7 +21,7 @@ from functools import partial
 from typing import Any
 
 import shiboken6
-from PySide6.QtCore import QObject, QSettings, Signal, Slot
+from PySide6.QtCore import QObject, QSettings, Qt, QTimer, Signal, Slot
 from PySide6.QtWidgets import QAbstractButton, QLineEdit, QSpinBox, QWidget
 
 from scopestudio.core.types import RunState, ScopeSettings
@@ -29,6 +29,8 @@ from scopestudio.instrument import EVENTS, AnalysisResult, Instrument
 from scopestudio.ui.widgets import ColorButton, ComboBox, KnobField, Segmented, SiSpinBox
 
 log = logging.getLogger(__name__)
+
+MIN_BREATHER_MS = 15  # between two deliveries of settings that other threads have changed
 
 
 class AppState(QObject):
@@ -55,6 +57,12 @@ class AppState(QObject):
         self._pending: AnalysisResult | None = None
         self._watchers: list[tuple[str, Callable[[], None]]] = []
         self._last_shown = 0.0
+        self._gui_thread = threading.get_ident()
+        self._changes_lock = threading.Lock()
+        self._changes: set[str] = set()  # paths changed by other threads that nobody has heard of yet
+        self._changes_announced = False  # they will be delivered without another event
+        self._breather = QTimer(self, singleShot=True, timerType=Qt.TimerType.PreciseTimer)
+        self._breather.timeout.connect(self._deliver_changes)
         self._incoming.connect(self._dispatch)
         self.settings_changed.connect(self._notify_watchers)
         self._unsubscribe = [
@@ -62,8 +70,9 @@ class AppState(QObject):
             *(
                 instrument.subscribe(name, partial(self._incoming.emit, name))
                 for name in EVENTS
-                if name != "result"
+                if name not in ("result", "settings")
             ),
+            instrument.subscribe("settings", self._settings_arrived),
         ]
 
     # -- results -----------------------------------------------------------------------
@@ -73,8 +82,44 @@ class AppState(QObject):
         self._pending = result
         self._incoming.emit("result", None)
 
+    def _settings_arrived(self, paths: set[str]) -> None:
+        if threading.get_ident() == self._gui_thread:
+            self.settings_changed.emit(paths)
+            return
+        # A script or a remote program can change settings much faster than the panels follow.  One event for
+        # each would fill the event queue, and Stop would have to wait behind all of them.
+        with self._changes_lock:
+            self._changes |= paths
+            if self._changes_announced:
+                return
+            self._changes_announced = True
+        self._incoming.emit("changes", None)
+
+    def _deliver_changes(self) -> None:
+        """Tell the panels what other threads have changed, then leave the window time for its user."""
+        begin = time.perf_counter()
+        if self._flush_changes():
+            self._breather.start(max(MIN_BREATHER_MS, round(1000 * (time.perf_counter() - begin))))
+            return
+        with self._changes_lock:
+            self._changes_announced = bool(self._changes)
+            again = self._changes_announced
+        if again:  # one came in at this very moment
+            self._breather.start(MIN_BREATHER_MS)
+
+    def _flush_changes(self) -> bool:
+        with self._changes_lock:
+            paths, self._changes = self._changes, set()
+        if paths:
+            self.settings_changed.emit(paths)
+        return bool(paths)
+
     @Slot(str, object)
     def _dispatch(self, event: str, payload: Any) -> None:
+        if event == "changes":
+            self._deliver_changes()
+            return
+        self._flush_changes()  # they came before this event
         if event == "result":
             self._deliver()
         elif event == "job":
@@ -83,7 +128,6 @@ class AppState(QObject):
         else:
             signals = {
                 "state": self.run_state,
-                "settings": self.settings_changed,
                 "device": self.device_changed,
                 "references": self.references_changed,
                 "mask": self.mask_changed,

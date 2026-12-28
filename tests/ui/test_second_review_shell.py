@@ -29,7 +29,7 @@ from scopestudio.io.exporters import export
 from scopestudio.io.presets import StateStore
 from scopestudio.io.session import Session, load_session, save_session
 from scopestudio.ui import main_window, theme
-from scopestudio.ui.borrow import borrow_settings
+from scopestudio.ui.borrow import Swap, borrow_settings
 from scopestudio.ui.dialogs.calibration import CalibrationWizard
 from scopestudio.ui.dialogs.device import DeviceDialog
 from scopestudio.ui.dialogs.probe import ProbeDialog
@@ -215,6 +215,22 @@ def test_demo_signals_put_the_settings_of_the_scope_aside(bench, qtbot):
     while window.undo.undo_text:
         window.undo.undo()
         assert state.settings.ch1.probe in (1.0, 10.0) and state.settings.ch2.unit in ("V", "A")
+
+
+def test_undo_notices_a_demo_before_it_is_told(bench, qtbot):
+    """Merged changes of the connecting thread can overtake the signal about the swap."""
+    keeper, history = bench.keeper, bench.undo
+    before = history.undo_text
+    keeper.swapped.disconnect(history._swapped)
+    bench.load_scenario("Mains power")
+    qtbot.waitUntil(
+        lambda: bench.state.settings.ch1.probe == 200.0 and not bench.connector.busy, timeout=8000
+    )
+    qtbot.waitUntil(lambda: history.undo_text != before, timeout=2000)
+    history._swapped(Swap("demo", ""))  # the late signal
+    assert history.undo_text == "several settings"
+    history._swapped(Swap("scope", "", keeper.own.settings))
+    assert history.undo_text == before
 
 
 def test_demo_device_without_a_scenario_is_a_playground_too(bench, qtbot):

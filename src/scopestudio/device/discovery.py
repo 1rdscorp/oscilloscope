@@ -359,8 +359,8 @@ def _describe(state: DeviceState, model: str, platform: str) -> tuple[str, str]:
         case DeviceState.BLANK_EEPROM:
             return (
                 "A USB chip of the type used in the scope is connected, but it does not say what it is.",
-                "If this is your scope, its EEPROM has lost the USB identity. You can still use it by "
-                "choosing the model yourself.",
+                "If this is your scope, its EEPROM has lost the USB identity. The tools of the "
+                "Hantek6022API project (github.com/Ho-Ro/Hantek6022API) can write it again.",
             )
         case DeviceState.FAULTY:
             return (

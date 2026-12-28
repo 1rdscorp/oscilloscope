@@ -296,7 +296,11 @@ def describe_frame(frame: Frame, device: str = "") -> list[tuple[str, str]]:
         rows.append(("Segment", f"{frame.segment + 1} of {frame.segments}"))
     if first.enob_gain:
         rows.append(("Resolution gain", f"{first.enob_gain:.1f} bit"))
-    clipped = [k for k, t in frame.traces.items() if t.clipped_low or t.clipped_high]
+    clipped = [
+        key + (" low" if trace.clipped_low else "") + (" high" if trace.clipped_high else "")
+        for key, trace in frame.traces.items()
+        if trace.clipped_low or trace.clipped_high
+    ]
     if clipped:
         rows.append(("Clipped", ", ".join(clipped)))
     if frame.overrun:
@@ -690,17 +694,51 @@ class _Common:
     traces: list[Trace]
     offsets: list[int | None]  # first sample, or None if the trace has to be interpolated
     notices: list[str]
+    missing: dict[str, int] = field(default_factory=dict)  # samples without a value, once read
 
-    def block(self, index: int, start: int, stop: int) -> np.ndarray:
-        """float64 samples of one trace; what is not a number becomes 0."""
+    def blocks(self, index: int, size: int) -> Iterator[np.ndarray]:
+        """All samples of a trace as float64 in blocks.  Missing ones repeat the value before them."""
+        held = None
+        missing = 0
+        for start in range(0, self.length, size):
+            values = self._load(index, start, min(start + size, self.length))
+            good = np.isfinite(values)
+            if not good.all():
+                missing += int(len(good) - np.count_nonzero(good))
+                if held is None:
+                    held = self._first_value(index, size)
+                last = np.maximum.accumulate(np.where(good, np.arange(len(good)), -1))
+                values = np.where(last >= 0, values[last], held)
+            held = values[-1]
+            yield values
+        self.missing[self.keys[index]] = missing
+
+    def _load(self, index: int, start: int, stop: int) -> np.ndarray:
         trace, offset = self.traces[index], self.offsets[index]
         if offset is not None:
-            values = np.asarray(trace.y[offset + start : offset + stop], dtype=np.float64)
-        else:
-            t = self.t0 + np.arange(start, stop) * self.dt
-            y = np.asarray(trace.y, dtype=np.float64)
-            values = np.interp((t - trace.t0) / trace.dt, np.arange(len(y)), y)
-        return np.nan_to_num(values, nan=0.0, posinf=0.0, neginf=0.0)
+            return np.asarray(trace.y[offset + start : offset + stop], dtype=np.float64)
+        position = (self.t0 + np.arange(start, stop) * self.dt - trace.t0) / trace.dt
+        count = len(trace.y)
+        first = min(max(math.floor(position[0]), 0), count - 1)
+        last = min(max(math.ceil(position[-1]) + 1, first + 1), count)
+        y = np.asarray(trace.y[first:last], dtype=np.float64)
+        return np.interp(position - first, np.arange(len(y)), y)
+
+    def _first_value(self, index: int, size: int) -> float:
+        for start in range(0, self.length, size):
+            values = self._load(index, start, min(start + size, self.length))
+            good = np.flatnonzero(np.isfinite(values))
+            if len(good):
+                return float(values[good[0]])
+        return 0.0
+
+    def missing_notices(self) -> list[str]:
+        """What to tell about the traces that have been read."""
+        return [
+            f"{key}: {count} samples are missing (gaps or undefined values); the last value was held."
+            for key, count in self.missing.items()
+            if count
+        ]
 
 
 def _common_axis(frame: Frame) -> _Common:
@@ -779,8 +817,12 @@ def _export_wav(path: Path, frame: Frame, opts: ExportOptions) -> list[str]:
 
     info = {
         "t0": common.t0, "dt": common.dt, "acquired": frame.wall_time, "rate": rate, "samples": common.length,
+        "overrun": frame.overrun,
         "channels": [
-            {"name": key, "unit": t.unit, "label": t.label, "lsb": t.lsb, "scale": 1.0 / scale}
+            {
+                "name": key, "unit": t.unit, "label": t.label, "lsb": t.lsb, "scale": 1.0 / scale,
+                "clipped_low": t.clipped_low, "clipped_high": t.clipped_high,
+            }
             for key, t, scale in zip(common.keys, common.traces, scales, strict=True)
         ],
     }  # fmt: skip
@@ -802,18 +844,18 @@ def _export_wav(path: Path, frame: Frame, opts: ExportOptions) -> list[str]:
     with open(path, "wb") as stream:
         stream.write(b"RIFF" + struct.pack("<I", 4 + len(chunks) + 8 + size) + b"WAVE" + chunks)
         stream.write(b"data" + struct.pack("<I", size))
-        for start in range(0, common.length, BLOCK * 8):
-            stop = min(start + BLOCK * 8, common.length)
-            block = np.empty((stop - start, channels), "<f4" if is_float else "<i2")
-            for index, scale in enumerate(scales):
-                values = common.block(index, start, stop) * scale
+        for parts in zip(*(common.blocks(i, BLOCK * 8) for i in range(channels)), strict=True):
+            block = np.empty((len(parts[0]), channels), "<f4" if is_float else "<i2")
+            for index, (part, scale) in enumerate(zip(parts, scales, strict=True)):
+                values = part * scale
                 if not is_float:
                     values = np.rint(values)
                     clipped += int(np.count_nonzero(np.abs(values) > 32767))
                     values = np.clip(values, -32767, 32767)
                 block[:, index] = values
             stream.write(block.tobytes())
-            progress.advance(stop - start)
+            progress.advance(len(block))
+    notices += common.missing_notices()
     if clipped:
         notices.append(f"{clipped} samples exceed the range of the file and were clipped.")
     return notices
@@ -830,8 +872,7 @@ def _wav_scales(common: _Common, opts: ExportOptions, notices: list[str]) -> lis
         return [full] * len(common.keys)
     peaks: dict[str, float] = {}
     for index, trace in enumerate(common.traces):
-        for start in range(0, common.length, BLOCK * 8):
-            block = common.block(index, start, min(start + BLOCK * 8, common.length))
+        for block in common.blocks(index, BLOCK * 8):
             peaks[trace.unit] = max(peaks.get(trace.unit, 0.0), float(np.abs(block).max(initial=0.0)))
     notices += [
         f"Full scale is {format_si(peak, unit, 5)}." if peak else "The signal is zero throughout."
@@ -965,9 +1006,12 @@ def _export_sigrok(path: Path, frame: Frame, opts: ExportOptions) -> list[str]:
     if logic:
         device.append("unitsize=1")
     units = json.dumps([t.unit for t in common.traces])
+    flags = {"overrun": frame.overrun, "clipped": [[t.clipped_low, t.clipped_high] for t in common.traces]}
     metadata = (
         f"[global]\nsigrok version={APP_NAME} {__version__}\nscopestudio t0={common.t0!r}\n"
-        f"scopestudio units={units}\n\n[device 1]\n" + "\n".join(device) + "\n"
+        f"scopestudio units={units}\nscopestudio flags={json.dumps(json_ready(flags))}\n\n[device 1]\n"
+        + "\n".join(device)
+        + "\n"
     )
 
     progress = _Progress(opts, common.length * (count + logic))
@@ -986,12 +1030,10 @@ def _export_sigrok(path: Path, frame: Frame, opts: ExportOptions) -> list[str]:
                 progress.advance(stop - start)
         step = SIGROK_CHUNK // 4
         for index in range(count):
-            for number, start in enumerate(range(0, common.length, step), 1):
-                stop = min(start + step, common.length)
-                samples = common.block(index, start, stop).astype("<f4")
-                archive.writestr(f"analog-1-{first_analog + index}-{number}", samples.tobytes())
-                progress.advance(stop - start)
-    return notices
+            for number, block in enumerate(common.blocks(index, step), 1):
+                archive.writestr(f"analog-1-{first_analog + index}-{number}", block.astype("<f4").tobytes())
+                progress.advance(len(block))
+    return notices + common.missing_notices()
 
 
 # --------------------------------------------------------------------------------------

@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-or-later
-"""Instrument-style input widgets shared by all panels."""
+"""Instrument-style controls and labels shared by the shell, the panels and the dialogs."""
 
 from __future__ import annotations
 
@@ -8,7 +8,17 @@ from collections.abc import Callable, Sequence
 from typing import Any
 
 from PySide6.QtCore import QEvent, QPointF, QRectF, QSize, Qt, Signal
-from PySide6.QtGui import QColor, QKeyEvent, QMouseEvent, QPainter, QPen, QValidator, QWheelEvent
+from PySide6.QtGui import (
+    QColor,
+    QIcon,
+    QKeyEvent,
+    QMouseEvent,
+    QPainter,
+    QPaintEvent,
+    QPen,
+    QValidator,
+    QWheelEvent,
+)
 from PySide6.QtWidgets import (
     QAbstractSpinBox,
     QButtonGroup,
@@ -17,14 +27,159 @@ from PySide6.QtWidgets import (
     QFormLayout,
     QHBoxLayout,
     QLabel,
+    QMenu,
+    QPushButton,
     QSizePolicy,
+    QSpinBox,
     QToolButton,
     QVBoxLayout,
     QWidget,
 )
 
-from scopestudio.core.units import format_compact, parse_si, step_125
+from scopestudio.core.units import format_si, parse_si, step_125
 from scopestudio.ui import theme
+
+#: Units that people write with a prefix.  Others stay as they are: "0.5 %" and "0.3 div", not "300 mdiv".
+_PREFIXED_UNITS = frozenset("V A s Hz S Bd W VA var Ohm Ω J Wh F H K Pa bar N m g T bit/s".split())
+
+
+def trimmed(text: str) -> str:
+    """ "1.500 kHz" without the zeros that say nothing: "1.5 kHz"."""
+    number, space, rest = text.partition(" ")
+    if "." in number:
+        number = number.rstrip("0").rstrip(".")
+    return f"{number}{space}{rest}"
+
+
+def compact(value: float, unit: str = "", digits: int = 7) -> str:
+    """Shortest text for a number in an input field, with at most ``digits`` digits: "1.5 kHz", "0.5 %"."""
+    if not math.isfinite(value):
+        return "---"
+    if unit in _PREFIXED_UNITS or unit.partition("/")[0] in _PREFIXED_UNITS or unit.startswith("/"):
+        return trimmed(format_si(value, unit, digits))
+    return f"{value + 0.0:.{digits}g} {unit}".rstrip()
+
+
+# --------------------------------------------------------------------------------------
+# Labels
+# --------------------------------------------------------------------------------------
+
+
+def set_role(widget: QWidget, role: str) -> None:
+    """Colour of a label by its meaning: "", "dim", "ok", "warn", "error" or "heading"."""
+    if (widget.property("role") or "") != role:
+        widget.setProperty("role", role)
+        restyle(widget)
+
+
+def restyle(widget: QWidget) -> None:
+    """Apply the style sheet again after a property that it looks at has changed."""
+    widget.style().unpolish(widget)
+    widget.style().polish(widget)
+
+
+def dim_label(text: str = "", *, wrap: bool = False) -> QLabel:
+    """Label for a remark or a caption."""
+    label = QLabel(text)
+    label.setProperty("role", "dim")
+    label.setWordWrap(wrap)
+    return label
+
+
+class LineLabel(QLabel):
+    """Label that asks for one line and wraps only when it does not get that much."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.setWordWrap(True)
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Preferred)
+
+    def sizeHint(self) -> QSize:
+        size = self.fontMetrics().size(0, self.text())
+        return QSize(size.width() + 4, size.height() + 2)
+
+    def minimumSizeHint(self) -> QSize:
+        return QSize(80, self.fontMetrics().height())
+
+
+class ElidedLabel(QLabel):
+    """One line of text that is shortened with "…" where the space ends."""
+
+    def __init__(self, mode: Qt.TextElideMode = Qt.TextElideMode.ElideRight) -> None:
+        """``mode`` ElideMiddle suits paths, whose end matters most."""
+        super().__init__()
+        self._mode = mode
+        self.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
+        self.setMinimumWidth(60)
+
+    def paintEvent(self, event: QPaintEvent) -> None:
+        area = self.contentsRect()
+        text = self.fontMetrics().elidedText(self.text(), self._mode, area.width())
+        with QPainter(self) as painter:
+            painter.setPen(self.palette().color(self.foregroundRole()))
+            painter.drawText(area, Qt.AlignmentFlag.AlignVCenter | Qt.AlignmentFlag.AlignLeft, text)
+
+
+# --------------------------------------------------------------------------------------
+# Buttons
+# --------------------------------------------------------------------------------------
+
+
+def set_emphasis(button: QPushButton, kind: str) -> None:
+    """Look of a button: "primary" for the main action, "danger" to end or delete something, "" for others."""
+    if (button.property("emphasis") or "") != kind:
+        button.setProperty("emphasis", kind)
+        button.setProperty("primary", kind == "primary")
+        button.setProperty("danger", kind == "danger")
+        restyle(button)
+
+
+def action_button(
+    text: str, tooltip: str, slot: Callable[[], Any] | None = None, *, emphasis: str = "",
+    icon: QIcon | None = None,
+) -> QPushButton:  # fmt: skip
+    button = QPushButton(text)
+    button.setToolTip(tooltip)
+    button.setAccessibleDescription(tooltip)
+    button.setAutoDefault(False)
+    set_emphasis(button, emphasis)
+    if slot is not None:
+        button.clicked.connect(lambda: slot())
+    if icon is not None:
+        button.setIcon(icon)
+        button.setIconSize(QSize(15, 15))
+    return button
+
+
+def tool_button(
+    text: str, tooltip: str, clicked: Callable[[], Any] | None = None, *, checkable: bool = False
+) -> QToolButton:
+    """Compact button for tool rows."""
+    button = QToolButton()
+    button.setText(text)
+    button.setToolTip(tooltip)
+    button.setAccessibleName(text if any(c.isalnum() for c in text) else tooltip)
+    button.setCheckable(checkable)
+    button.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+    if clicked is not None:
+        button.clicked.connect(lambda: clicked())
+    return button
+
+
+def menu_button(text: str, tooltip: str, menu: QMenu) -> QToolButton:
+    """Button that opens ``menu``.  The arrow is part of the text; the style's own one would overlap it."""
+    button = tool_button(f"{text} ▾", tooltip)
+    button.setAccessibleName(text)
+    button.setStyleSheet("QToolButton::menu-indicator { image: none; width: 0; }")
+    button.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
+    menu.setParent(button, menu.windowFlags())  # else nothing keeps it alive
+    button.setMenu(menu)
+    return button
+
+
+# --------------------------------------------------------------------------------------
+# Knobs and fields
+# --------------------------------------------------------------------------------------
 
 
 class Knob(QWidget):
@@ -108,8 +263,11 @@ class Knob(QWidget):
             super().keyPressEvent(event)
 
     def paintEvent(self, event: QEvent) -> None:
+        with QPainter(self) as painter:
+            self._paint(painter)
+
+    def _paint(self, painter: QPainter) -> None:
         t = theme.current()
-        painter = QPainter(self)
         painter.setRenderHint(QPainter.RenderHint.Antialiasing)
         side = min(self.width(), self.height())
         center = QPointF(self.width() / 2, self.height() / 2)
@@ -141,7 +299,8 @@ class Knob(QWidget):
 class SiSpinBox(QAbstractSpinBox):
     """Number field that understands SI prefixes ("2.5m", "10 kHz") and steps in 1-2-5 or linearly.
 
-    ``valueChanged`` is emitted only for changes made by the user; :meth:`setValue` is silent.
+    It shows at most ``digits`` digits but keeps the exact value.  ``valueChanged`` is emitted only for
+    changes made by the user; :meth:`setValue` is silent.
     """
 
     valueChanged = Signal(float)
@@ -155,7 +314,7 @@ class SiSpinBox(QAbstractSpinBox):
         step: float = 0.0,
         sequence: Sequence[float] | None = None,
         special: dict[float, str] | None = None,
-        digits: int = 5,
+        digits: int = 4,
         parent: QWidget | None = None,
     ) -> None:
         super().__init__(parent)
@@ -165,6 +324,9 @@ class SiSpinBox(QAbstractSpinBox):
         self._special = special or {}
         self._digits = digits
         self._value = 0.0
+        # QLineEdit.isModified() is no use here: Qt clears it on Enter before it reports editingFinished.
+        self._edited = False
+        self.lineEdit().textEdited.connect(self._text_edited)
         self.setKeyboardTracking(False)
         self.setCorrectionMode(QAbstractSpinBox.CorrectionMode.CorrectToPreviousValue)
         self.editingFinished.connect(self._commit)
@@ -182,7 +344,7 @@ class SiSpinBox(QAbstractSpinBox):
 
     def setValue(self, value: float) -> None:
         self._value = float(value)
-        if not (self.lineEdit().hasFocus() and self.lineEdit().isModified()):
+        if not (self.lineEdit().hasFocus() and self._edited):
             self._show()
 
     def setUnit(self, unit: str) -> None:
@@ -195,22 +357,36 @@ class SiSpinBox(QAbstractSpinBox):
     def setSequence(self, sequence: Sequence[float] | None) -> None:
         self._sequence = tuple(sequence) if sequence else None
 
+    def setStep(self, step: float) -> None:
+        self._linear_step = step
+
+    def fine(self, value: float, steps: int) -> float:
+        """``value`` moved by fifths of the linear step, for turning a knob with Shift held down."""
+        unit = self._linear_step / 5
+        return round(value / unit + steps) * unit if unit else value
+
+    def revert(self) -> None:
+        """Forget what the user has typed but not confirmed."""
+        self._show()
+
+    def _text_edited(self) -> None:
+        self._edited = True
+
     def _format(self, value: float) -> str:
         for key, text in self._special.items():
             if math.isclose(value, key, rel_tol=1e-9, abs_tol=1e-15):
                 return text
-        return format_compact(float(f"{value:.{self._digits}g}"), self._unit)
+        return compact(value, self._unit, self._digits)
 
     def _show(self) -> None:
         self.lineEdit().setText(self._format(self._value))
-        self.lineEdit().setModified(False)
+        self._edited = False
         self._mark(True)
 
     def _mark(self, valid: bool) -> None:
         if self.property("invalid") != (not valid):
             self.setProperty("invalid", not valid)
-            self.style().unpolish(self)
-            self.style().polish(self)
+            restyle(self)
 
     def _parse(self, text: str) -> float:
         for key, special in self._special.items():
@@ -219,7 +395,7 @@ class SiSpinBox(QAbstractSpinBox):
         return parse_si(text, self._unit)
 
     def _commit(self) -> None:
-        if not self.lineEdit().isModified():
+        if not self._edited:
             return
         try:
             value = self._parse(self.lineEdit().text())
@@ -242,7 +418,7 @@ class SiSpinBox(QAbstractSpinBox):
             self._mark(True)
             return QValidator.State.Acceptable, text, position
         except ValueError:
-            self._mark(not self.lineEdit().isModified())
+            self._mark(not self._edited)
             return QValidator.State.Intermediate, text, position
 
     def stepEnabled(self) -> QAbstractSpinBox.StepEnabledFlag:
@@ -265,6 +441,32 @@ class SiSpinBox(QAbstractSpinBox):
 
     def wheelEvent(self, event: QWheelEvent) -> None:
         # Scrolling a panel must not change values by accident.
+        if self.hasFocus():
+            super().wheelEvent(event)
+        else:
+            event.ignore()
+
+
+class NumberField(SiSpinBox):
+    """Number field for values that are typed rather than turned: it shows up to seven digits."""
+
+    def __init__(self, unit: str = "", *limits: float, digits: int = 7, **options: Any) -> None:
+        super().__init__(unit, *limits, digits=digits, **options)
+
+
+class CountField(QSpinBox):
+    """Whole number that ignores the wheel unless it has the focus, like the other fields."""
+
+    def __init__(self, minimum: int, maximum: int, unit: str = "", special: str = "") -> None:
+        """``special`` replaces the lowest number, e.g. "Automatic"."""
+        super().__init__()
+        self.setRange(minimum, maximum)
+        self.setSuffix(f" {unit}" if unit else "")
+        self.setSpecialValueText(special)
+        self.setKeyboardTracking(False)
+        self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
+
+    def wheelEvent(self, event: QWheelEvent) -> None:
         if self.hasFocus():
             super().wheelEvent(event)
         else:
@@ -345,7 +547,11 @@ class ColorButton(QToolButton):
 
     def set_color(self, color: str) -> None:
         self._color = color
-        self.setStyleSheet(f"background: {color}; min-width: 26px;")
+        # The arrow of a context menu would look like part of the colour.
+        self.setStyleSheet(
+            f"QToolButton {{ background: {color}; min-width: 26px; }}"
+            " QToolButton::menu-indicator { image: none; }"
+        )
 
     def _choose(self) -> None:
         color = QColorDialog.getColor(QColor(self._color), self, "Trace colour")
@@ -501,12 +707,12 @@ class Lamp(QWidget):
         self.update()
 
     def paintEvent(self, event: QEvent) -> None:
-        painter = QPainter(self)
-        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-        painter.setPen(Qt.PenStyle.NoPen)
         glow = QColor(self._color)
         glow.setAlpha(70)
-        painter.setBrush(glow)
-        painter.drawEllipse(QRectF(0, 0, 14, 14))
-        painter.setBrush(self._color)
-        painter.drawEllipse(QRectF(3, 3, 8, 8))
+        with QPainter(self) as painter:
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(glow)
+            painter.drawEllipse(QRectF(0, 0, 14, 14))
+            painter.setBrush(self._color)
+            painter.drawEllipse(QRectF(3, 3, 8, 8))

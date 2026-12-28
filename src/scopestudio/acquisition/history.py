@@ -24,7 +24,8 @@ class FrameHistory:
     """Thread-safe list of past frames, oldest first.
 
     Frames are kept by reference and must be treated as immutable.  The newest frame is
-    always kept, even if it alone exceeds ``max_bytes``.
+    always kept, even if it alone exceeds ``max_bytes``, and so are the other segments of the
+    segmented acquisition it belongs to.
     """
 
     def __init__(self, depth: int = 200, max_bytes: int = 256 * 1024 * 1024) -> None:
@@ -66,7 +67,13 @@ class FrameHistory:
             self._trim()
 
     def _trim(self) -> None:
-        while len(self._frames) > self._depth or (self._bytes > self._max_bytes and len(self._frames) > 1):
+        if not self._frames:
+            return
+        newest = self._frames[-1][0]
+        together = 1 + (newest.segment if newest.segments > 1 else 0)
+        while len(self._frames) > together and (
+            len(self._frames) > self._depth or self._bytes > self._max_bytes
+        ):
             self._bytes -= self._frames.popleft()[1]
 
     def clear(self) -> None:

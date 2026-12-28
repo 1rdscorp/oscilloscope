@@ -140,13 +140,31 @@ class Ps2Decoder(Decoder):
 
         received: list[_Byte] = []
         k = 0
-        synchronous = f[0] - clk.t_start > 2.2 * period  # else the record may start inside a frame
+        # Without an idle bus at the beginning the record may start inside a frame.
+        synchronous = clk.initial and data.initial and f[0] - clk.t_start > 2.2 * period
+
+        def intact(i: int) -> bool:
+            """Are the eleven clock pulses from ``i`` on a byte from the device without any error?"""
+            return bool(not at_low[i] and sum(at_low[i + 1 : i + 10]) % 2 and at_low[i + 10])
+
         while k < n:
             request = held[k] and not at_rise[k] and (whole or k < n - 1)
             if held[k] and not request:
                 out.append(Annotation(f[k], r[k], "inhibit", "Host holds the clock", "Inh"))
                 synchronous = True
                 k += 1
+                continue
+            if not synchronous and not request:
+                # The next pause shows where frames begin and end.  Only intact bytes right before it
+                # are certain not to be a part of something else.
+                pause = next((i for i in range(k, n) if breaks[i]), n)
+                if pause == n:
+                    break
+                start = pause if held[pause] else pause + 1
+                while start - 11 >= k and intact(start - 11):
+                    start -= 11
+                k = start
+                synchronous = True
                 continue
             first = k + 1 if request else k
             last = first + 10
@@ -163,11 +181,7 @@ class Ps2Decoder(Decoder):
                 k = stopped if held[stopped] else stopped + 1
                 continue
             if not request and at_low[k]:
-                # Noise, or a record that starts inside a byte.
-                if synchronous:
-                    out.append(
-                        Annotation(f[k], r[k], "error", "No start bit", "Start", None, "warning", True)
-                    )
+                out.append(Annotation(f[k], r[k], "error", "No start bit", "Start", None, "warning", True))
                 synchronous = False
                 k += 1
                 continue

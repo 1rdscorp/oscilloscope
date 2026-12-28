@@ -9,11 +9,14 @@ Definitions
 * **Edges** are crossings of the middle level, by default 50 % between base and top, that go
   on to cross a hysteresis band of 30 % of the amplitude.  Their position is interpolated
   between samples; on slow edges a parabola is fitted through the samples of the band, which
-  removes most of the 8-bit quantisation and noise.
+  removes most of the 8-bit quantisation and noise.  Above 0.3 of the sample rate, where the
+  samples can miss the peak of a cycle, the signal is interpolated.
 * **Cycle** measurements use whole cycles only, from the first to the last like edge.
 * **Period and frequency** come from a line fitted through all edges of a steady signal.  For
   bursts they are those inside the bursts (``pulse_rate`` counts events per second), for data
-  signals the mean.  If noise buries the edges, the strongest spectral line is used.
+  signals the mean.  If noise buries the edges, or if the signal is so close to half the
+  sample rate (from about 0.485) that single cycles cannot be told apart, the strongest
+  spectral line is used.  In the latter case all other values based on edges are ``nan``.
 * A value that cannot be measured (constant signal, less than one cycle, crossings that are
   only noise, swing below 3 ADC codes for everything based on edges) is ``nan``.  Counts of a
   constant signal are 0.
@@ -28,6 +31,7 @@ preshoot, settling and bit rate average over at most 65536 edges; THD uses 65536
 
 from __future__ import annotations
 
+import logging
 import math
 from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
@@ -38,14 +42,18 @@ import numpy as np
 from scopestudio.core.types import MeasurementRequest, Trace
 from scopestudio.core.units import format_si
 from scopestudio.dsp import phase as _phase
-from scopestudio.dsp.interpolation import as_float, fill_nonfinite
+from scopestudio.dsp.interpolation import as_float, fill_nonfinite, half_way, is_constant
 from scopestudio.dsp.statistics import grid_step
+
+log = logging.getLogger(__name__)
 
 DEFAULT_THRESHOLDS = (0.1, 0.5, 0.9)
 #: Total hysteresis of the edge detection as a fraction of the amplitude.
 HYSTERESIS = 0.3
 #: Tolerance of the settling time as a fraction of the amplitude.
 SETTLING_BAND = 0.05
+#: Edges are not used if more than this share of the half cycles could not be found.
+MAX_HIDDEN = 0.001
 #: Reference resistance of ``dbm`` and ``power`` in ohms.
 REFERENCE_OHMS = 50.0
 
@@ -56,6 +64,8 @@ _MAX_FIT_SAMPLES = 400_000
 _LINE_SAMPLES = 1 << 16
 _DETAILED_EDGES = 1 << 16
 _GOLDEN = 0.6180339887498949
+_WINDOW = 256
+_FAST_CROSSINGS = 154  # in a window: a period of 3.3 samples; noise reaches 152 in one of 1000
 
 
 # --------------------------------------------------------------------------------------
@@ -127,8 +137,8 @@ def _shortest_half(ordered: np.ndarray) -> tuple[int, int]:
 
 def _find_levels(y: np.ndarray, low: float, high: float) -> Levels:
     span = high - low
-    if not span > 0:
-        return Levels(low, high)
+    if is_constant(y, low, high):
+        return Levels(low, low)
     ordered = np.sort(_spread_sample(y, _LEVEL_SAMPLES))
     middle = low + span / 2
     split = int(np.searchsorted(ordered, middle))
@@ -188,6 +198,7 @@ class _Crossings:
     x: np.ndarray  # refined position
     cell: np.ndarray  # the crossing lies between samples cell and cell + 1
     rising: np.ndarray
+    hidden: float = 0.0  # share of the half cycles that could not be found, see reveal_peaks
 
 
 _NO_CROSSINGS = _Crossings(np.empty(0), np.empty(0, dtype=np.int64), np.empty(0, dtype=bool))
@@ -229,16 +240,76 @@ def level_runs(
     above[0::2] = y[0] > level
     above[1::2] = not above[0]
     outside = (y > upper) | (y < lower)
-    start = np.append(0, cell + 1)
-    if 8 * start.size < y.size:
-        return cell, above, np.logical_or.reduceat(outside, start)
+    if 8 * above.size < y.size:
+        return cell, above, np.logical_or.reduceat(outside, np.append(0, cell + 1))
     # Runs of a few samples: nearly all are settled by looking at their first and last one.
-    stop = np.append(cell + 1, y.size)
-    reaches = outside[start] | outside[stop - 1]
-    open_runs = np.flatnonzero(~reaches & (stop - start > 2))
-    if open_runs.size:
-        reaches[open_runs] = _range_reduce(outside, start[open_runs], stop[open_runs], np.logical_or)
+    reaches = np.append(outside[0], outside[1:][cell]) | np.append(outside[cell], outside[-1])
+    unsettled = np.flatnonzero(~reaches)
+    start = np.where(unsettled > 0, cell[unsettled - 1] + 1, 0) if cell.size else np.zeros_like(unsettled)
+    stop = np.append(cell + 1, y.size)[unsettled]
+    longer = stop - start > 2
+    if longer.any():
+        reaches[unsettled[longer]] = _range_reduce(outside, start[longer], stop[longer], np.logical_or)
     return cell, above, reaches
+
+
+# Above about 0.3 of the sample rate the highest sample of a half cycle can lie so low that it does
+# not leave the hysteresis band.  One of the samples and the values half-way between them always
+# reaches 0.7 of the peak, so these values decide where the samples do not.
+
+
+def _crossing_counts(cells: np.ndarray, size: int) -> tuple[np.ndarray, np.ndarray]:
+    """Crossings in every 256 samples of a record, and whether they mean a fast signal.
+
+    ``cells`` are those of :func:`level_runs`, ``size`` is the length of the record.  A sine
+    crosses the level twice per period, noise after every other sample.  Less than 32 samples
+    cannot tell the speed.
+    """
+    if size < _WINDOW:
+        fast = size >= 32 and _WINDOW * cells.size >= _FAST_CROSSINGS * size
+        return np.array([cells.size]), np.array([fast])
+    borders = np.arange(size // _WINDOW + 1) * _WINDOW
+    counts = np.diff(np.searchsorted(cells, borders))
+    return counts, counts >= _FAST_CROSSINGS
+
+
+def is_fast(cells: np.ndarray, size: int) -> bool:
+    """Whether more than 1 % of a record holds a signal above about 0.3 of the sample rate."""
+    fast = _crossing_counts(cells, size)[1]
+    return np.count_nonzero(fast) > 0.01 * fast.size
+
+
+def reveal_peaks(
+    y: np.ndarray,
+    start: int,
+    stop: int,
+    runs: tuple[np.ndarray, np.ndarray, np.ndarray],
+    upper: float,
+    lower: float,
+) -> float:
+    """Complete ``reaches`` in the ``runs`` of a fast signal by values between the samples.
+
+    ``runs`` is the result of :func:`level_runs` for ``y[start:stop]``; its last array is
+    changed.  Returns the share of the half cycles that stay hidden even so.  Parts next to a
+    slow or quiet part do not count for it, because noise crosses the level there.
+    """
+    cells, above, reaches = runs
+    if stop - start < 2:
+        return 0.0
+    k = np.flatnonzero(~reaches)
+    # A run of a fast signal has one or two samples and therefore at most three values around them.
+    first, last = np.append(0, cells)[k], np.append(cells, stop - start - 2)[k]
+    around = half_way(y, start + np.stack((first, (first + last) // 2, last)))
+    reaches[k] = np.where(above[k], around.max(axis=0) > upper, around.min(axis=0) < lower)
+
+    counts, fast = _crossing_counts(cells, stop - start)
+    inside = fast.copy()
+    inside[1:] &= fast[:-1]
+    inside[:-1] &= fast[1:]
+    # Three samples on one side of the level mean that noise turned the sign of a low peak.
+    missed = cells[np.flatnonzero(~reaches[1:-1] | (np.diff(cells) > 2))] // _WINDOW
+    total = int(counts[inside].sum())
+    return np.count_nonzero(inside[np.minimum(missed, fast.size - 1)]) / total if total else 0.0
 
 
 def _find_crossings(y: np.ndarray, level: float, half_band: float) -> _Crossings:
@@ -247,12 +318,20 @@ def _find_crossings(y: np.ndarray, level: float, half_band: float) -> _Crossings
         return _NO_CROSSINGS
     upper, lower = level + half_band, level - half_band
     cells, above, reaches = level_runs(y, level, upper, lower)
+    fast = is_fast(cells, y.size)
+    if fast:
+        hidden = reveal_peaks(y, 0, y.size, (cells, above, reaches), upper, lower)
     candidates = np.flatnonzero(reaches)
     side = above[candidates]
     toggles = np.flatnonzero(side[1:] != side[:-1]) + 1
     if toggles.size == 0:
         return _NO_CROSSINGS
     cell, rising = cells[candidates[toggles] - 1], side[toggles]
+    if fast:
+        middle = half_way(y, cell).astype(np.float64)
+        later = (middle > level) == (y[cell] > level)  # the crossing lies in the second half of the cell
+        a, b = np.where(later, middle, y[cell]), np.where(later, y[cell + 1], middle)
+        return _Crossings(cell + 0.5 * (later + (level - a) / (b - a)), cell, rising, hidden)
     x = _interpolate(y, cell, level)
     if y.size > 8 * cell.size:  # otherwise the edges are too fast to have samples in the band
         departed, arrived = _band_transit(y, cell, upper, lower)
@@ -260,6 +339,17 @@ def _find_crossings(y: np.ndarray, level: float, half_band: float) -> _Crossings
             leave, arrive = departed[chosen], arrived[chosen]
             x[chosen] = _refine(y, x[chosen], (leave + arrive) / 2, level, arrive - leave)
     return _Crossings(x, cell, rising)
+
+
+def fast_edges(y: np.ndarray, level: float, half_band: float) -> tuple[np.ndarray, np.ndarray]:
+    """Positions in samples and directions (True = rising) of the edges of a fast signal.
+
+    Without any if too many of them could not be found.
+    """
+    found = _find_crossings(y, level, half_band)
+    if found.hidden > MAX_HIDDEN:
+        found = _NO_CROSSINGS
+    return found.x, found.rising
 
 
 def _band_transit(
@@ -473,20 +563,43 @@ class TraceAnalysis:
 
     @property
     def crossings(self) -> _Crossings:
-        return _NO_CROSSINGS if self._noise else self._raw_crossings
+        return _NO_CROSSINGS if self._noise or self.unresolved else self._raw_crossings
+
+    @property
+    def unresolved(self) -> bool:
+        """True for a signal so close to half the sample rate that its cycles cannot be counted."""
+        return self._raw_crossings.hidden > MAX_HIDDEN and not self._noise
 
     @cached_property
     def _noise(self) -> bool:
         """True for a signal without clear states whose crossings follow no rhythm."""
         if self.levels.base_clear or self.levels.top_clear:
             return False
-        periods = np.diff(self._raw_crossings.x[self._raw_crossings.rising])
+        x = self._raw_crossings.x
+        if x.size == 0:
+            return False
+        typical = float(np.median(x[2:] - x[:-2])) if x.size > 2 else self.y.size
+        if typical >= 8 and self._roughness > 1.0:
+            return True
+        periods = np.diff(x[self._raw_crossings.rising])
         if periods.size < 4:
             return False
         if np.median(np.abs(np.diff(periods))) <= 0.25 * np.median(periods):
             return False
         # A signal near half the sample rate looks irregular too, but has one line at the edge rate.
         return not abs(self._line * float(np.mean(periods)) - 1.0) < 0.05
+
+    @cached_property
+    def _roughness(self) -> float:
+        """Mean square change from one sample to the next over the variance.
+
+        2 for white noise and 0.6 for a sine with 8 samples per period.
+        """
+        total = 0.0
+        for start in range(0, self.y.size - 1, _BLOCK):
+            change = np.diff(self.y[start : start + _BLOCK + 1])
+            total += float(np.einsum("i,i->", change, change))
+        return _ratio(total / max(1, self.y.size - 1), self.moments[1])
 
     @cached_property
     def _line(self) -> float:
@@ -524,6 +637,8 @@ class TraceAnalysis:
     @cached_property
     def _rhythm(self) -> tuple[float, bool]:
         """Period in seconds and whether the edges follow it steadily over the whole record."""
+        if self.unresolved:
+            return _ratio(self.dt, self._line), True
         found = [_mean_period(x) for x in (self.rising, self.falling) if x.size > 1]
         if not found:
             # Edges lost in noise: a spectral line can still tell the period.
@@ -636,7 +751,7 @@ class TraceAnalysis:
             complete = (start > previous[chosen][valid]) & (stop < following[chosen][valid])
             start, stop = start[complete], stop[complete]
             # An edge that rests half way (a burst that starts from its middle) is not a fast edge.
-            swift = stop - start <= 5 * np.median(stop - start) if start.size else complete
+            swift = stop - start <= 5 * np.median(stop - start) if start.size else complete[complete]
             start, stop = start[swift], stop[swift]
             duration = stop - start
             band = duration * 0.1 / (high - low)  # samples between level - 5 % and level + 5 %
@@ -732,6 +847,9 @@ def _mean_period(x: np.ndarray) -> tuple[float, int, bool]:
 def _distortion(y: np.ndarray, period: float) -> tuple[float, float]:
     """THD and THD+N in % from Hann-weighted correlations over whole cycles.
 
+    Harmonics above half the sample rate are measured where they are folded to.  Those that
+    fall on 0 Hz, on half the sample rate, on the fundamental or on a harmonic of lower order
+    are left out; without any harmonic left the THD is ``nan``.
     ``period`` is in samples.  At most 65536 points are used: long periods are averaged down,
     short ones use the middle of the record, which then still holds many cycles.
     """
@@ -755,18 +873,28 @@ def _distortion(y: np.ndarray, period: float) -> tuple[float, float]:
     np.cos(angle, out=rotation.real)
     np.negative(np.sin(angle), out=rotation.imag)
     carrier = window * y + 0j
-    powers = []
+    powers: list[float] = []
+    apart = 1.5 / size  # lines of whole cycles do not disturb each other from 2 bins on
+    taken = [0.0]
     for k in range(1, order + 1):
-        if k / period >= 0.5:
-            break
         carrier *= rotation
-        droop = np.sinc(k / period) / np.sinc(k / period / factor)  # of the block averages
+        folded = abs(k / period - round(k / period))
+        if folded > 0.5 - apart / 2 or any(abs(folded - other) < apart for other in taken):
+            if k == 1:
+                return _NAN, _NAN
+            continue
+        taken.append(folded)
+        # Of the block averages, which leave at least 64 points per period.
+        droop = np.sinc(k / period) / np.sinc(k / period / factor) if factor > 1 else 1.0
         powers.append(2.0 * abs(complex(carrier.sum())) ** 2 / weight**2 / droop**2)
     if not powers or powers[0] <= 0:
         return _NAN, _NAN
     total = float(np.dot(window**2, y * y + lost)) / float(np.dot(window, window))
+    rest = math.sqrt(max(0.0, total - powers[0]) / powers[0])
+    if len(powers) < 2:
+        return _NAN, 100.0 * rest
     thd = math.sqrt(sum(powers[1:]) / powers[0])
-    return 100.0 * thd, 100.0 * max(thd, math.sqrt(max(0.0, total - powers[0]) / powers[0]))
+    return 100.0 * thd, 100.0 * max(thd, rest)
 
 
 # --------------------------------------------------------------------------------------
@@ -922,7 +1050,7 @@ def _bit_rate(a: TraceAnalysis) -> float:
 
 
 def _count(a: TraceAnalysis, value: int) -> float:
-    return float(value) if a.y.size else _NAN
+    return float(value) if a.y.size and not a.unresolved else _NAN
 
 
 def _delay(a: TraceAnalysis, b: TraceAnalysis, first: str, second: str) -> float:
@@ -1239,6 +1367,9 @@ def _evaluate(definition: MeasurementDef, sources: Iterable[TraceAnalysis]) -> f
         try:
             value = float(definition.compute(*sources))
         except (OverflowError, ZeroDivisionError, ValueError):  # math on absurd input
+            return _NAN
+        except Exception:  # one kind must never take the others with it
+            log.debug("measurement %s failed", definition.kind, exc_info=True)
             return _NAN
     return value if math.isfinite(value) else _NAN
 

@@ -598,9 +598,9 @@ def test_component_curves() -> None:
 def test_transistor_curves() -> None:
     y = PAIRS["transistor"](steps=4, frequency=100, gain=200, base_step=1e-5, shunt=100, early=1e2)
     y = y.samples(0, 40_000, 1e6)
-    middle = y[5000::10_000]  # Vce = 5 V in the middle of each sweep
-    np.testing.assert_allclose(middle[:, 0], 5, atol=1e-3)
-    np.testing.assert_allclose(middle[:, 1], 0.2 * 1.05 * np.arange(1, 5), rtol=1e-3)
+    middle = y[5000::10_000]  # Vce = 4.8 V in the middle of each sweep
+    np.testing.assert_allclose(middle[:, 0], 4.8, atol=1e-3)
+    np.testing.assert_allclose(middle[:, 1], 0.2 * 1.048 * np.arange(1, 5), rtol=1e-3)
 
 
 def test_lissajous_and_filter() -> None:

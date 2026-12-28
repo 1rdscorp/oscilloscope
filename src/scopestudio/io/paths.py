@@ -199,17 +199,40 @@ def unique_path(path: str | os.PathLike[str]) -> Path:
 # --------------------------------------------------------------------------------------
 
 
+def largest_file(folder: Path) -> int:
+    """Largest file in bytes that the drive of ``folder`` can hold: 4 GB on FAT, 0 = no such limit."""
+    return 2**32 - 1 if _file_system(folder).upper().startswith("FAT") else 0
+
+
+def _file_system(folder: Path) -> str:
+    """Name of the file system as Windows calls it, e.g. ``NTFS`` or ``FAT32``; empty if unknown."""
+    if sys.platform != "win32":
+        return ""
+    import ctypes
+
+    kernel = ctypes.windll.kernel32
+    root, name = ctypes.create_unicode_buffer(1024), ctypes.create_unicode_buffer(64)
+    if not kernel.GetVolumePathNameW(str(folder.absolute()), root, len(root)):
+        return ""
+    found = kernel.GetVolumeInformationW(root, None, 0, None, None, None, name, len(name))
+    return name.value if found else ""
+
+
+def write_cause(error: OSError) -> str:
+    """Why writing failed, as the end of a sentence."""
+    if error.errno in (errno.ENOSPC, getattr(errno, "EDQUOT", None)):
+        return "the disk is full"
+    if error.errno == errno.EFBIG:
+        return "the file system does not allow files of this size"
+    if isinstance(error, PermissionError):
+        return "access to the file was denied"
+    if isinstance(error, FileNotFoundError):
+        return "the folder no longer exists"
+    return str(error.strerror or error)
+
+
 def write_error(path: Path, error: OSError) -> FileError:
     """Explain why ``path`` could not be written."""
-    if error.errno in (errno.ENOSPC, getattr(errno, "EDQUOT", None)):
-        return FileError(
-            f"{path.name} was not saved: the disk is full.", "Free some space or choose a drive."
-        )
-    if error.errno == errno.EFBIG:
-        return FileError(
-            f"{path.name} was not saved: the file system does not allow files of this size.",
-            "FAT32 drives stop at 4 GB; use a drive formatted with NTFS or exFAT.",
-        )
     if isinstance(error, PermissionError):
         return FileError(
             f"{path.name} cannot be written.",
@@ -217,7 +240,12 @@ def write_error(path: Path, error: OSError) -> FileError:
         )
     if isinstance(error, FileNotFoundError):
         return FileError(f"The folder {path.parent} does not exist.", "Choose another folder.")
-    return FileError(f"{path.name} was not saved: {error.strerror or error}.")
+    hint = ""
+    if error.errno in (errno.ENOSPC, getattr(errno, "EDQUOT", None)):
+        hint = "Free some space or choose another drive."
+    elif error.errno == errno.EFBIG:
+        hint = "FAT32 drives stop at 4 GB; use a drive formatted with NTFS or exFAT."
+    return FileError(f"{path.name} was not saved: {write_cause(error)}.", hint)
 
 
 def read_error(path: Path, error: OSError) -> FileError:

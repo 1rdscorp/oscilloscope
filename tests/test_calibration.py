@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import itertools
 import json
 import math
 import re
@@ -13,7 +14,7 @@ import numpy as np
 import pytest
 
 from scopestudio.device import calibration as cal
-from scopestudio.device import demo, protocol
+from scopestudio.device import demo, emulator, hantek, protocol
 from scopestudio.device.base import RANGES, Calibration, DeviceConfig, DeviceError
 from scopestudio.device.calibration import (
     CalibrationCancelled,
@@ -327,6 +328,82 @@ def test_slow_drift_is_rejected(device: DemoDevice) -> None:
     assert results["CH2", 10].accepted
 
 
+def true_offset(result: cal.OffsetResult) -> float:
+    return (demo._OFFSET_HS if result.high_speed else demo._OFFSET)[result.channel][result.gain_code]
+
+
+@pytest.mark.parametrize("volts", [0.07, 0.3], ids=["70 mV", "300 mV"])
+@pytest.mark.parametrize("grounded_first", [False, True])
+def test_input_that_changes_during_the_calibration(
+    device: DemoDevice, grounded_first: bool, volts: float
+) -> None:
+    """A short circuit that comes late or falls off: at no moment may a wrong zero slip through."""
+    steps = 16  # 4 ranges, 2 sample rates, 2 passes
+    for change_at in range(1, steps):
+        connect(device, 0.0 if grounded_first else volts)
+        step = itertools.count()
+
+        def progress(fraction: float, message: str, step=step, change_at=change_at) -> None:
+            if next(step) == change_at:
+                connect(device, volts if grounded_first else 0.0)
+
+        report = OffsetCalibrator(device, averages=1, progress=progress).run()
+        for channel in BOTH:
+            results = [r for r in report.results if r.channel == channel]
+            wrong = [r for r in results if abs(r.offset - true_offset(r)) > 1.0]
+            assert all(math.isfinite(r.residual) for r in results)
+            if any(r.accepted for r in wrong):
+                # All ranges saw the same voltage twice; that is for the user to decide.
+                assert report.connected_voltage(channel) == pytest.approx(volts, rel=0.05), change_at
+        assert not report.ok and report.problems
+        if volts == 0.07 and change_at < steps - 1:
+            assert any("CH1: the input changed" in p for p in report.problems), change_at
+
+
+def test_input_that_changes_within_a_range() -> None:
+    bus = emulator.EmulatedBus(speed=10)
+    ends = [math.inf]
+    bus.add_device(
+        state=protocol.FirmwareState.READY,
+        noise_counts=0.5,
+        signal=lambda channel, start, n, rate: np.where((start + np.arange(n)) / rate < ends[0], 0.07, 0.0),
+    )
+    scope = hantek.Hantek6022(backend=bus)
+    scope.open()
+    before = scope.calibration
+    for seconds in (0.6, 1.4, 3.1):
+        ends[0] = bus.now() + seconds
+        report = OffsetCalibrator(scope, averages=5).run()
+        assert not report.ok
+        merged = report.merged(before)
+        for channel in BOTH:
+            for gain in RANGES:
+                assert merged.offset[channel][gain] == pytest.approx(
+                    emulator.DEFAULT_OFFSETS[channel][gain], abs=0.2
+                )
+    scope.close()
+
+
+def test_slow_warming_up_is_tolerated(device: DemoDevice) -> None:
+    """Less than one count from the first to the second pass is no change of the input."""
+    step = itertools.count()
+
+    def progress(fraction: float, message: str) -> None:
+        connect(device, next(step) * 0.0002)  # 0.05 counts per step in the most sensitive range
+
+    report = OffsetCalibrator(device, averages=1, progress=progress).run()
+    assert report.ok
+    assert max(abs(r.residual) for r in report.results) > 0.2
+
+
+def test_noise_in_one_range_does_not_spoil_the_others(device: DemoDevice) -> None:
+    device.set_signal("CH2", "sine", frequency=50, amplitude=0.1)
+    report = OffsetCalibrator(device, averages=2).run()
+    accepted = {r.gain_code: r.accepted for r in report.results if r.channel == "CH2"}
+    assert accepted == {10: False, 5: False, 2: True, 1: True}
+    assert all(r.accepted for r in report.results if r.channel == "CH1")
+
+
 def test_calibration_can_be_cancelled() -> None:
     device = DemoDevice()  # real time: would take several seconds
     device.open()
@@ -511,8 +588,6 @@ def test_calibrated_readings_are_right_in_every_range(device: DemoDevice) -> Non
 
 def test_calibration_through_the_usb_driver(tmp_path: Path) -> None:
     """The same procedure on the real driver with an emulated scope."""
-    emulator = pytest.importorskip("scopestudio.device.emulator")
-    hantek = pytest.importorskip("scopestudio.device.hantek")
     level = {"volts": 0.0}
     offsets = {"CH1": {1: 1.4, 2: -0.7, 5: 3.3, 10: -4.6}, "CH2": {1: -2.8, 2: 1.2, 5: -2.1, 10: 5.3}}
     errors = {"CH1": {1: 1.05, 2: 0.97, 5: 1.0, 10: 1.08}, "CH2": {1: 0.94, 2: 1.0, 5: 1.03, 10: 0.99}}

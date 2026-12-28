@@ -238,6 +238,14 @@ def _member(name: str) -> zipfile.ZipInfo:
     return info
 
 
+def unpacked_size(archive: zipfile.ZipFile, path: Path, max_bytes: int) -> int:
+    """Sum of all members in bytes.  Raises FileError if that is more than ``max_bytes``."""
+    total = sum(info.file_size for info in archive.infolist())
+    if total > max_bytes:
+        raise FileError(f"{path.name} needs {total / 1024**3:.1f} GB of memory; that is too much.")
+    return total
+
+
 def read_npy(archive: zipfile.ZipFile, name: str, kinds: str = "fiub") -> np.ndarray:
     """One ``.npy`` member with a dtype of ``kinds``, by default plain numbers.
 
@@ -391,17 +399,23 @@ def load_session(
             f"{path.name} is not a session file, or it is damaged.",
             "If it was copied or downloaded, the copy may be incomplete.",
         ) from error
+    except MemoryError as error:
+        raise FileError(f"{path.name} is too large for the memory of this computer.") from error
     except OSError as error:
         raise read_error(path, error) from error
+
+
+class _OverBudget(Exception):
+    """More arrays were asked for than the file holds."""
 
 
 class _Reader:
     def __init__(self, archive: zipfile.ZipFile, path: Path, max_bytes: int) -> None:
         self.archive, self.path = archive, path
         self.warnings: list[str] = []
-        total = sum(info.file_size for info in archive.infolist())
-        if total > max_bytes:
-            raise FileError(f"{path.name} needs {total / 1024**3:.1f} GB of memory; that is too much.")
+        # Bytes of arrays that may still be unpacked.  A manifest can name the same member again and
+        # again, but files of this program never do.
+        self.budget = unpacked_size(archive, path, max_bytes)
 
     def session(self, with_history: bool) -> Session:
         manifest = self._manifest()
@@ -482,6 +496,8 @@ class _Reader:
     def _traces(self, entries: Any, what: str) -> dict[str, Trace]:
         traces: dict[str, Trace] = {}
         for key, entry in entries.items() if isinstance(entries, dict) else ():
+            if self.budget < 0:
+                break
             try:
                 arrays = [
                     self._array(entry[part]) if entry.get(part) else None for part in ("file", "min", "max")
@@ -489,12 +505,20 @@ class _Reader:
                 if arrays[0] is None:
                     raise ValueError("no samples")
                 traces[key] = trace_from_info(entry, *arrays)
+            except _OverBudget:
+                self.warnings.append(
+                    f"{what} {key} and everything after it was left out:"
+                    " the file lists the same samples several times."
+                )
             except (*DAMAGED, TypeError, AttributeError) as error:
                 log.debug("trace %s cannot be read", key, exc_info=True)
                 self.warnings.append(f"{what} {key} is damaged and was left out ({error}).")
         return traces
 
     def _array(self, name: Any) -> np.ndarray:
+        self.budget -= self.archive.getinfo(str(name)).file_size
+        if self.budget < 0:
+            raise _OverBudget
         array = read_npy(self.archive, str(name))
         if array.ndim != 1:
             raise ValueError("not a waveform")

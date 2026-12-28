@@ -16,6 +16,7 @@ import numpy as np
 
 _LEVELS = 256
 _MAX_XY_POINTS = 1 << 21
+_GOLDEN = 0.6180339887498949
 
 
 # --------------------------------------------------------------------------------------
@@ -213,7 +214,11 @@ class PersistenceMap:
         return x[index], y[index]
 
     def _add_path(self, x: np.ndarray, y: np.ndarray, weight: float) -> None:
-        """Lines in any direction, stepped at one point per pixel."""
+        """Lines in any direction, stepped at one point per pixel.
+
+        If that makes more than about 2 million points, all lines get fewer and brighter ones,
+        at other places in every line, so that a figure drawn over and over has no gaps.
+        """
         good = np.isfinite(x) & np.isfinite(y)
         both = np.flatnonzero(good[1:] & good[:-1])
         x = np.clip(x, -1e6, 1e6)
@@ -226,12 +231,20 @@ class PersistenceMap:
         steps = np.ceil(np.maximum(np.abs(bx - ax), np.abs(by - ay))).astype(np.int64)
         longest = max(1, _MAX_XY_POINTS // len(ax))
         np.clip(steps, 1, max(longest, 2 * max(self.width, self.height)), out=steps)
-        total = np.repeat(steps, steps)
-        start = np.repeat(np.cumsum(steps) - steps, steps)
-        share = (np.arange(len(total)) - start + 0.5) / total
-        px = np.repeat(ax, steps) + np.repeat(bx - ax, steps) * share
-        py = np.repeat(ay, steps) + np.repeat(by - ay, steps) * share
-        self._deposit(np.floor(px).astype(np.int64), py, py, weight / total**self.slew_dimming)
+        amount = weight / steps**self.slew_dimming
+        offset = np.full(len(steps), 0.5)
+        total = int(steps.sum())
+        if total > _MAX_XY_POINTS:
+            fewer = np.maximum(steps * (_MAX_XY_POINTS / total), 1.0).astype(np.int64)
+            amount *= steps / fewer
+            steps = fewer
+            offset = (np.arange(len(steps)) * _GOLDEN) % 1.0
+        offset -= np.cumsum(steps) - steps
+        segment = np.repeat(np.arange(len(steps)), steps)
+        share = (np.arange(len(segment)) + offset[segment]) / steps[segment]
+        px = ax[segment] + (bx - ax)[segment] * share
+        py = ay[segment] + (by - ay)[segment] * share
+        self._deposit(np.floor(px).astype(np.int64), py, py, amount[segment])
 
     def _deposit(self, column: np.ndarray, ya: np.ndarray, yb: np.ndarray, amount: np.ndarray) -> None:
         """Vertical strokes from ``ya`` to ``yb`` in ``column``."""

@@ -83,6 +83,36 @@ def find_alignment(bits: np.ndarray, width: int) -> tuple[int, float]:
     return offset, float(rough[best])
 
 
+def _alternates(bits: np.ndarray, width: int) -> bool:
+    """Do words of ``width`` bits come from two channels in turn, with the same sample in both or
+    with half of the word or less in use?
+
+    The other possibility is two shorter samples in one word.  Then all words are alike: left, right,
+    left, right would be one smooth sequence.
+    """
+    n_words = min(len(bits) // width - 1, 600)
+    if n_words < 16:
+        return False
+    used = np.flatnonzero(bits[: n_words * width].reshape(n_words, width).mean(axis=0) > 0.01)
+    if not used.size:
+        return False
+    # Padding is a run of bits that are always 0; the word starts behind it.
+    zeros = np.diff(np.append(used, used[0] + width)) - 1
+    k = int(np.argmax(zeros))
+    padded = zeros[k] >= width // 4
+    start = int(used[(k + 1) % used.size]) if padded else find_alignment(bits, width)[0]
+    value = _signed(_words(bits, start + width * np.arange(n_words), width), width).astype(np.float64)
+    step = np.diff(value) ** 2
+    even, odd = float(step[0::2].mean()), float(step[1::2].mean())
+    if not padded:
+        return min(even, odd) < 1e-6 * max(even, odd)  # every sample comes twice
+    # Every other step is smaller if left and right are similar.  If they are not, samples two apart,
+    # which are from the same channel, differ less than neighbours do.
+    same = float(np.mean((value[2:] - value[:-2]) ** 2))
+    chance = math.exp(3.2 / math.sqrt(n_words))  # the ratio of two such means that is likely to be chance
+    return max(even, odd) > max(2.0, chance**2) * min(even, odd) or even + odd > 2 * max(1.5, chance) * same
+
+
 class _Clocked(NamedTuple):
     bits: np.ndarray  # bool
     time: np.ndarray  # sampling instants (s)
@@ -294,8 +324,11 @@ class I2sDecoder(Decoder):
         rough = [find_alignment(sample, w)[1] for w in candidates]
         # Two short words also look smooth when read as one long word: prefer the shorter one.
         slot = next(w for w, r in zip(candidates, rough, strict=True) if r <= 3 * min(rough))
-        width = min(width or slot, slot)
         certain = min(rough) < 0.7
+        # Half a slot looks smooth too if both channels carry the same or the second half is empty.
+        if certain and 2 * slot in candidates and _alternates(sample, 2 * slot):
+            slot *= 2
+        width = min(width or slot, slot)
 
         for number, (lo, hi) in enumerate(spans):
             if offset >= 0:

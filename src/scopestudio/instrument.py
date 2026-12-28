@@ -24,6 +24,8 @@ from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field, replace
 from typing import Any
 
+import numpy as np
+
 from scopestudio.acquisition.autoset import run_autoset
 from scopestudio.acquisition.engine import AcquisitionEngine
 from scopestudio.core import types as T
@@ -47,6 +49,13 @@ from scopestudio.io import paths
 log = logging.getLogger(__name__)
 
 EVENTS = ("result", "state", "settings", "error", "device", "references", "mask", "mask_fail")
+#: Changing one of these makes averaged spectra start again; a changed frequency grid does so by itself.
+_SPECTRUM_AVERAGE_SETTINGS = tuple(
+    f"spectrum.{name}" for name in ("average", "average_count", "window", "fft_size", "sources", "remove_dc")
+)
+_LONG_TRANSFORM = 0.03  # s; slower spectra are computed beside the live display
+_DEAD = (T.RunState.DISCONNECTED, T.RunState.ERROR)
+_RUNNING = (T.RunState.ARMED, T.RunState.TRIGGERED, T.RunState.AUTO, T.RunState.ROLL)
 
 
 @dataclass
@@ -100,17 +109,41 @@ class Instrument:
         self._remove_mask_tap: Callable[[], None] | None = None
         self._stats: dict[tuple[str, str, str], RunningStats] = {}
         self._averagers: dict[str, SpectrumAverager] = {}
+        self._averaged: dict[str, Spectrum] = {}
+        self._restart_averages = False
+        self._averaged_seq = -1
         self._counted_seq = -1
+        self._shown: T.Frame | None = None  # a frame that did not come from the device is on display
         self._mailbox: T.Frame | None = None
+        self._recompute = False  # the mailbox asks for the stopped record with the present settings
+        self._posted = 0  # number of the frame or request that was put into the mailbox last
         self._wake = threading.Condition()
         self._closing = False
         self._result_count = 0
+        self._analysed = 0  # number of the frame that ``last`` was computed from
         self._result_ready = threading.Condition()
+        self._acquisition = 0
+        self._newest: tuple[int, int] | None = None  # seq and number of the newest frame of that acquisition
+        self._completed: tuple[int, int, int] = (0, 0, 0)  # acquisition, and its last frame as above
+        self._device_lock = threading.RLock()  # held while a device is put into use or released
         self._reconnecting: threading.Event | None = None  # set it to give up
-        self.engine = AcquisitionEngine(self._on_frame, self._on_state, self._on_error)
+        self._awaited: tuple[ScopeDevice, threading.Thread] | None = None  # by the last reconnection
+        # What the user wants to be going on, whether there is a device or not.
+        self._start = "run"  # how the acquisition was started last, "run" or "single"
+        self._wanted = False  # it has neither been stopped nor come to its end
+        self._seen = T.RunState.DISCONNECTED  # state that was reported last
+        self.engine = AcquisitionEngine(self._on_acquired, self._on_state, self._on_error)
         self.engine.update_settings(self._settings)
         self._worker = threading.Thread(target=self._analysis_loop, name="analysis", daemon=True)
         self._worker.start()
+        # Long transforms must not hold up the traces, so they get a thread of their own.
+        self._spectrum_lock = threading.Lock()
+        self._spectra: tuple[dict[str, Spectrum], dict[str, SpectralQuality]] = ({}, {})
+        self._spectrum_seconds = 0.0
+        self._spectrum_request: AnalysisResult | None = None
+        self._spectrum_wake = threading.Condition()
+        self._spectrum_worker = threading.Thread(target=self._spectrum_loop, name="spectrum", daemon=True)
+        self._spectrum_worker.start()
 
     # -- observers -------------------------------------------------------------------------
 
@@ -140,39 +173,81 @@ class Instrument:
     # -- device ----------------------------------------------------------------------------
 
     def connect(self, device: ScopeDevice) -> DeviceInfo:
-        """Open ``device`` (if it is not open yet) and make it the signal source.  Raises DeviceError."""
+        """Open ``device`` (if it is not open yet) and make it the signal source.  Raises DeviceError.
+
+        If this fails, ``device`` is closed, so that the scope can be opened again.
+        """
         self.disconnect()
-        device.apply_settings(self._settings.device)
-        device.open()
-        self._attach(device)
+        if self._awaited is not None and self._awaited[0] is device:
+            self._join_reconnection()  # it may be opening this very device
+        try:
+            self._open(device)
+            with self._device_lock:
+                self.disconnect()  # what another thread may have connected meanwhile
+                self._attach(device)
+        except BaseException:
+            self._close(device)
+            raise
         return device.info
 
+    def _open(self, device: ScopeDevice) -> None:
+        device.apply_settings(self._settings.device)
+        device.open()
+
     def _attach(self, device: ScopeDevice) -> None:
-        stored = CalibrationStore(paths.calibration_dir()).load(device.info.serial)
+        """Make an open device the signal source.  What can fail comes first."""
+        info, wanted = device.info, self._settings.device
+        try:
+            stored = CalibrationStore(paths.calibration_dir()).load(info.serial)
+        except paths.FileError as error:
+            log.warning("the calibration of the scope itself is used: %s", error)
+            stored = None
         if stored is not None:
             device.calibration = stored
+        problem: DeviceError | None = None
         if device.capabilities.cal_output:
-            device.set_cal_frequency(self._settings.device.cal_frequency_hz)
-        self.device = device
+            try:
+                device.set_cal_frequency(wanted.cal_frequency_hz)
+            except DeviceDisconnected:
+                raise
+            except DeviceError as error:
+                problem = error  # only the probe adjustment needs this output
         self.engine.set_device(device)
         self.engine.update_settings(self._settings)
-        self._emit("device", device.info)
+        with self._lock:
+            self.device, self._reconnecting = device, None
+        self._emit("device", info)
+        if problem is not None:
+            self._on_error(problem)
 
-    def disconnect(self) -> None:
-        """Release the device, or give up waiting for one that was unplugged."""
-        if self._reconnecting is not None:
-            self._reconnecting.set()
-            self._reconnecting = None
-        device, self.device = self.device, None
-        if device is None:
-            return
-        self.engine.stop()
-        self.engine.set_device(None)
+    def _close(self, device: ScopeDevice) -> None:
+        """Take ``device`` out of use, if it is in use, and close it."""
+        with self._device_lock:
+            with self._lock:
+                if self.device is device:
+                    self.device = None
+            if self.engine.device is device:
+                self.engine.set_device(None)
         try:
             device.close()
         except Exception:
             log.exception("closing the device failed")
-        self._emit("device", None)
+
+    def disconnect(self) -> None:
+        """Release the device, or give up waiting for one that was unplugged."""
+        with self._lock:
+            give_up, self._reconnecting = self._reconnecting, None
+            self._wanted = False
+        if give_up is not None:
+            give_up.set()
+        with self._device_lock:
+            with self._lock:
+                device, self.device = self.device, None
+            if device is None:
+                return
+            self.engine.stop()
+            self._close(device)
+            self._emit("device", None)
 
     @property
     def device_info(self) -> DeviceInfo | None:
@@ -184,40 +259,53 @@ class Instrument:
         return self._reconnecting is not None
 
     def _device_lost(self) -> None:
-        device, self.device = self.device, None
-        if device is None:
-            return
-        give_up = self._reconnecting = threading.Event()
-        threading.Thread(
-            target=self._reconnect, args=(device, give_up), name="reconnect", daemon=True
-        ).start()
+        with self._lock:
+            device, self.device = self.device, None
+            if device is None:
+                return
+            give_up = self._reconnecting = threading.Event()
+            thread = threading.Thread(
+                target=self._reconnect, args=(device, give_up), name="reconnect", daemon=True
+            )
+            self._awaited = device, thread
+            thread.start()
 
     def _reconnect(self, device: ScopeDevice, give_up: threading.Event) -> None:
-        """Wait until the scope is plugged in again and carry on where it stopped."""
-        self.engine.set_device(None)
+        """Wait until the scope is back and carry on where it stopped."""
+        # The connection is dead even if the scope is on the bus again, or if only one request has
+        # failed.  Windows does not find the returned scope as long as the old handle is open.
+        self._close(device)
         self._emit("device", None)
         while not give_up.wait(self.RECONNECT_INTERVAL):
             try:
-                device.open()
-            except DeviceError as error:
+                self._open(device)
+                with self._device_lock:
+                    if give_up.is_set():
+                        break
+                    self._attach(device)
+            except Exception as error:  # whatever it is, the next attempt may succeed
                 log.debug("still waiting for the device: %s", error)
+                self._close(device)
                 continue
-            if give_up.is_set():
-                break
-            self._reconnecting = None
-            try:
-                self._attach(device)
-                self.run()
-            except DeviceError as error:
-                self._on_error(error)
+            with self._lock:
+                if self._wanted and self.device is device:
+                    self._launch()
             return
-        device.close()
+        if self.device is not device:
+            self._close(device)
+
+    def _join_reconnection(self, timeout: float | None = None) -> None:
+        """Wait for the end of a reconnection that has been given up."""
+        thread = self._awaited[1] if self._awaited is not None else None
+        if thread is not None and thread is not threading.current_thread():
+            thread.join(timeout)
 
     def calibration_changed(self) -> None:
         """Use a changed ``device.calibration`` from now on and remember it for this scope."""
-        if self.device is None:
+        device = self.device
+        if device is None:
             return
-        CalibrationStore(paths.calibration_dir()).save(self.device.info.serial, self.device.calibration)
+        CalibrationStore(paths.calibration_dir()).save(device.info.serial, device.calibration)
         self.engine.update_settings(self._settings)
         if not self.running:
             self.reprocess()
@@ -231,6 +319,9 @@ class Instrument:
         self.run()
 
     # -- run control -----------------------------------------------------------------------
+    #
+    # While the scope is awaited after a disconnect, these methods decide what happens when it is
+    # back.  An acquisition that was going on is started again unless something else was asked for.
 
     @property
     def state(self) -> T.RunState:
@@ -238,38 +329,81 @@ class Instrument:
 
     @property
     def running(self) -> bool:
-        return self.state in (T.RunState.ARMED, T.RunState.TRIGGERED, T.RunState.AUTO, T.RunState.ROLL)
+        return self.state in _RUNNING
 
     def run(self) -> None:
-        self.engine.run()
-
-    def stop(self) -> None:
-        self.engine.stop()
+        self._begin("run")
 
     def single(self) -> None:
-        self.engine.single()
+        self._begin("single")
+
+    def _begin(self, start: str) -> None:
+        self._shown = None
+        with self._lock:
+            self._start, self._wanted = start, True
+            waiting = self._reconnecting is not None
+        if not waiting:
+            self._launch()
+
+    def _launch(self) -> None:
+        if self._start == "single":
+            self.engine.single()
+        else:
+            self.engine.run()
+
+    def stop(self) -> None:
+        with self._lock:
+            self._wanted = False
+        self.engine.stop()
+        with self._lock:
+            if not self.running:
+                self._wanted = False  # a state from before the stop may have been reported meanwhile
 
     def force_trigger(self) -> None:
-        self.engine.force_trigger()
+        self._shown = None
+        with self._lock:
+            waiting = self._reconnecting is not None
+            if not (self._wanted if waiting else self.running):
+                self._start, self._wanted = "single", True  # this is what the engine makes of it
+        if not waiting:
+            self.engine.force_trigger()
 
     def capture(self, timeout: float = 5.0) -> AnalysisResult:
-        """Acquire one fresh record and return it analysed.  Raises TimeoutError."""
-        with self._result_ready:
-            before = self._result_count
-        started = time.time()
+        """Acquire one fresh record and return it analysed.  Raises TimeoutError.
+
+        An acquisition that is running is ended first, so all samples were taken after the call.
+        An average or an envelope is complete when it is returned, ``timeout`` has to allow for
+        that; of a set of segments it is the last one.
+        """
+        self.engine.stop()
+        before = self.acquisition
         self.single()
-        deadline = time.monotonic() + timeout
         with self._result_ready:
-            while True:
-                fresh = self.last is not None and self._result_count > before
-                if fresh and self.last.frame.wall_time >= started - 0.001:
-                    return self.last
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    break
-                self._result_ready.wait(remaining)
+            if self._result_ready.wait_for(lambda: self.completed_since(before) is not None, timeout):
+                return self.last
         self.stop()
         raise TimeoutError(f"no trigger within {timeout:g} s")
+
+    @property
+    def acquisition(self) -> int:
+        """Number of the present (or last) acquisition; every start from the stopped state counts.
+
+        After ``engine.stop()`` it is valid for everything that was started before.
+        """
+        return self._acquisition
+
+    def completed_since(self, number: int) -> AnalysisResult | None:
+        """The final result of an acquisition with a number above ``number``, None if there is none (yet).
+
+        Final means that the acquisition has stopped and that its last frame has been analysed.
+        Times are no way to find that out: the clock of the scope is not that of the computer, and
+        a record may begin long before its trigger.
+        """
+        acquisition, seq, posted = self._completed
+        last = self.last
+        if acquisition > number and self._analysed >= posted and last is not None and last.frame.seq == seq:
+            return last
+        return None
 
     # -- settings --------------------------------------------------------------------------
 
@@ -311,9 +445,9 @@ class Instrument:
         prefixes = {p.split(".")[0] for p in paths}
         if prefixes & {"*", "ch1", "ch2", "timebase", "math", "analysis", "acquisition"}:
             self.reset_statistics()
-        if prefixes & {"*", "spectrum", "timebase"}:
-            self._averagers.clear()
-        if prefixes & {"*", "device"} and self.device is not None:
+        if paths & {"*", *_SPECTRUM_AVERAGE_SETTINGS}:
+            self._restart_averages = True
+        if prefixes & {"*", "device"}:
             self._apply_device_settings(paths)
         self.engine.update_settings(self._settings)
         self._watch_mask()
@@ -322,37 +456,66 @@ class Instrument:
             self.reprocess()
 
     def _apply_device_settings(self, paths_changed: set[str]) -> None:
-        wanted = self._settings.device
+        device, wanted = self.device, self._settings.device
+        if device is None:
+            return
         try:
             if paths_changed & {"*", "device.has_ac_mod", "device.transfer_size", "device.transfer_count"}:
                 self.engine.call_device(lambda device: device.apply_settings(wanted))
-            if paths_changed & {"*", "device.cal_frequency_hz"} and self.device.capabilities.cal_output:
+            if paths_changed & {"*", "device.cal_frequency_hz"} and device.capabilities.cal_output:
                 self.engine.call_device(lambda device: device.set_cal_frequency(wanted.cal_frequency_hz))
         except Exception as error:
             self._on_error(error)
 
     def reprocess(self) -> None:
-        """Compute the stopped record again with the current settings."""
-        frame = self.engine.reprocess()
-        if frame is None and self.last is not None:
-            frame = self.last.frame
-        if frame is not None:
-            self._on_frame(frame)
+        """Compute what is on display again with the current settings.  Returns at once.
+
+        This happens on the analysis thread, where many changes in a row, as from a turned knob, become one.
+        """
+        if self._shown is not None:
+            self._on_frame(self._shown)
+            return
+        with self._wake:
+            self._recompute = True
+            self._posted += 1
+            self._wake.notify()
 
     def show_frame(self, frame: T.Frame) -> None:
         """Analyse and publish a frame that did not come from the device: history, session, import.
 
-        Its REF traces become references.
+        It stays on display, whatever settings change, until the next acquisition.  Its REF traces
+        become references.
         """
-        self.engine.stop()
+        self._shown = frame
+        self.stop()
         for key, trace in frame.traces.items():
             if key.startswith("REF"):
                 self.references[key] = trace
                 self._emit("references", key)
         self._on_frame(frame)
 
+    def show_session(self, settings: T.ScopeSettings, frame: T.Frame | None, references: dict[str, T.Trace],
+                     history: Iterable[T.Frame] = ()) -> None:  # fmt: skip
+        """Put the content of a session file on display."""
+        self.stop()
+        for key in set(self.references) | set(references):
+            if key in references:
+                self.references[key] = references[key]
+            else:
+                del self.references[key]
+            self._emit("references", key)
+        self.apply_settings(settings)
+        past = list(history)
+        if past:
+            self.engine.history.clear()
+            for old in past:
+                self.engine.history.add(old)
+        if frame is not None:
+            self.show_frame(frame)
+
     def autoset(self) -> bool:
         """Find a useful setup for the connected signals and run.  False if no signal was found."""
+        self._shown = None
         outcome = run_autoset(self.engine, self._settings)
         self.apply_settings(outcome.settings)
         self.run()
@@ -361,7 +524,14 @@ class Instrument:
     # -- references and mask ---------------------------------------------------------------
 
     def store_reference(self, key: str, trace: T.Trace) -> None:
-        self.references[key] = replace(trace, name=key, y=trace.y.copy(), label=trace.label or trace.name)
+        self.references[key] = replace(
+            trace,
+            name=key,
+            label=trace.label or trace.name,
+            y=trace.y.copy(),
+            y_min=None if trace.y_min is None else trace.y_min.copy(),
+            y_max=None if trace.y_max is None else trace.y_max.copy(),
+        )
         self._emit("references", key)
         self._refresh()
 
@@ -390,10 +560,14 @@ class Instrument:
         if mask is None:
             return
         source = s.mask.source
-        trace = frame.traces.get(source)
-        if trace is None and source.startswith("MATH"):
-            trace = math_channels.evaluate_all(s.math, frame.traces).traces.get(source)
-        outcome = mask.test(trace) if trace is not None else None
+        try:
+            trace = frame.traces.get(source)
+            if trace is None and source.startswith("MATH"):
+                trace = math_channels.evaluate_all(s.math, frame.traces).traces.get(source)
+            outcome = mask.test(trace) if trace is not None else None
+        except Exception:  # the engine would drop this tap, and the counters would stop without a word
+            log.exception("mask test failed")
+            return
         if outcome is None or not outcome.valid:
             return
         if outcome.passed:
@@ -434,13 +608,16 @@ class Instrument:
         index = int(key[-1]) - 1
         if key.startswith("MATH"):
             return s.math[index].units_per_div
-        reference = self.references.get(key)
         own = s.references[index].units_per_div
-        return (
-            own
-            or (float(abs(reference.y).max()) / 3 if reference is not None and len(reference.y) else 1.0)
-            or 1.0
-        )
+        if own:
+            return own
+        reference = self.references.get(key)
+        peak = 0.0
+        if reference is not None and len(reference.y):
+            with np.errstate(invalid="ignore"):
+                magnitude = np.abs(reference.y)
+            peak = float(np.max(magnitude, where=np.isfinite(magnitude), initial=0.0))
+        return peak / 3 or 1.0
 
     def _refresh(self) -> None:
         if not self.running and self.last is not None:
@@ -454,13 +631,19 @@ class Instrument:
             raise KeyError(f"unknown measurement {kind!r}")
         if self.last is None:
             return float("nan")
-        traces = self._gated(self.last.frame, self._settings)
+        traces = self.gated_traces(self.last.frame)
         return measure_many(
             [T.MeasurementRequest(kind, source, source2)], traces, thresholds=self._thresholds()
         )[0]
 
     def reset_statistics(self) -> None:
         self._stats.clear()
+
+    def reset_spectrum_averages(self) -> None:
+        """Start averages and peak hold of the spectrum again."""
+        self._restart_averages = True
+        if not self.running:
+            self.reprocess()
 
     def analyze(self, frame: T.Frame) -> AnalysisResult:
         """Compute everything the settings ask for.  Runs on the caller's thread."""
@@ -501,8 +684,9 @@ class Instrument:
         a = self._settings.analysis
         return a.threshold_low, a.threshold_mid, a.threshold_high
 
-    def _gated(self, frame: T.Frame, s: T.ScopeSettings) -> dict[str, T.Trace]:
+    def gated_traces(self, frame: T.Frame, settings: T.ScopeSettings | None = None) -> dict[str, T.Trace]:
         """The part of every trace that measurements look at."""
+        s = settings or self._settings
         gate = s.analysis.gate
         if gate == "record":
             return frame.traces
@@ -525,7 +709,7 @@ class Instrument:
         requests = [r for r in s.measurements if r.enabled and r.kind in REGISTRY]
         # The same frame comes again after a stop and after every change of a display setting.
         fresh = result.frame.seq != self._counted_seq
-        values = measure_many(requests, self._gated(result.frame, s), thresholds=self._thresholds())
+        values = measure_many(requests, self.gated_traces(result.frame, s), thresholds=self._thresholds())
         for request, value in zip(requests, values, strict=True):
             stats = self._stats.setdefault((request.kind, request.source, request.source2), RunningStats())
             if s.analysis.statistics and fresh:
@@ -534,17 +718,58 @@ class Instrument:
         self._counted_seq = result.frame.seq
 
     def _transform(self, result: AnalysisResult) -> None:
+        """Spectra of the frame; while running and if they take long, the latest finished ones."""
+        if self.running and self._start == "run" and self._spectrum_seconds > _LONG_TRANSFORM:
+            with self._spectrum_wake:
+                self._spectrum_request = result
+                self._spectrum_wake.notify()
+            wanted = result.settings.spectrum.sources
+            spectra, qualities = self._spectra
+            result.spectra = {key: spectra[key] for key in wanted if key in spectra}
+            result.quality = {key: qualities[key] for key in wanted if key in qualities}
+        else:
+            self._compute_spectra(result)
+
+    def _compute_spectra(self, result: AnalysisResult) -> None:
+        started = time.perf_counter()
         s = result.settings.spectrum
-        for key in s.sources:
-            trace = result.frame.traces.get(key)
-            if trace is None or len(trace.y) < 16:
-                continue
-            spectrum = compute_spectrum(trace, s, remove_mean=s.remove_dc)
-            if s.average != "off":
-                averager = self._averagers.setdefault(key, SpectrumAverager(s.average, s.average_count))
-                spectrum = averager.add(spectrum)
-            result.spectra[key] = spectrum
-            result.quality[key] = trace_quality(trace)
+        spectra: dict[str, Spectrum] = {}
+        qualities: dict[str, SpectralQuality] = {}
+        with self._spectrum_lock:
+            if self._restart_averages:
+                self._restart_averages = False
+                self._averagers.clear()
+            fresh = result.frame.seq != self._averaged_seq
+            for key in s.sources:
+                trace = result.frame.traces.get(key)
+                if trace is None or len(trace.y) < 16:
+                    continue
+                spectrum = compute_spectrum(trace, s, remove_mean=s.remove_dc)
+                if s.average != "off":
+                    averager = self._averagers.get(key)
+                    if averager is None:
+                        averager = self._averagers[key] = SpectrumAverager(s.average, s.average_count)
+                        fresh = True
+                    if fresh:
+                        self._averaged[key] = averager.add(spectrum)
+                    spectrum = self._averaged[key]
+                spectra[key] = spectrum
+                qualities[key] = trace_quality(trace)
+            self._averaged_seq = result.frame.seq
+            self._spectra = spectra, qualities
+            self._spectrum_seconds = time.perf_counter() - started
+        result.spectra, result.quality = spectra, qualities
+
+    def _spectrum_loop(self) -> None:
+        while True:
+            with self._spectrum_wake:
+                self._spectrum_wake.wait_for(lambda: self._spectrum_request is not None or self._closing)
+                if self._closing:
+                    return
+                result, self._spectrum_request = self._spectrum_request, None
+            self._run_step(result.errors, "spectrum", self._compute_spectra, result)
+            if self.last is result:  # nothing newer has come, so nobody else would show this spectrum
+                self._emit("result", result)
 
     @staticmethod
     def _decode(result: AnalysisResult, index: int, decoder: T.DecoderSettings) -> None:
@@ -559,39 +784,100 @@ class Instrument:
 
     # -- worker ----------------------------------------------------------------------------
 
-    def _on_frame(self, frame: T.Frame) -> None:
+    def _on_frame(self, frame: T.Frame) -> int:
+        """Have ``frame`` analysed and published; returns its number."""
         with self._wake:
             self._mailbox = frame
+            self._posted += 1
             self._wake.notify()
+            return self._posted
+
+    def _on_acquired(self, frame: T.Frame) -> None:
+        """A frame from the engine.  It reports frames and states in order, on one thread."""
+        if self._shown is not None:
+            return  # the last record of the acquisition that show_frame() has ended
+        self._newest = frame.seq, self._on_frame(frame)
 
     def _on_state(self, state: T.RunState) -> None:
+        with self._lock:
+            before, self._seen = self._seen in _RUNNING, state
+            # A device that is taken away also ends in the state STOPPED for a moment.
+            complete = before and state is T.RunState.STOPPED and self._reconnecting is None
+            if state in _RUNNING:
+                self._wanted = True
+                if not before:
+                    self._acquisition += 1
+                    self._newest = None
+            elif complete:
+                self._wanted = False
+        if complete and self._newest is not None:
+            with self._result_ready:
+                self._completed = self._acquisition, *self._newest
+                self._result_ready.notify_all()
         self._emit("state", state)
 
     def _on_error(self, error: Exception) -> None:
+        lost = isinstance(error, DeviceDisconnected)
+        if lost and self._reconnecting is not None:
+            log.debug("reported already: %s", error)
+            return
         log.warning("%s", error)
         self._emit("error", error)
-        if isinstance(error, DeviceDisconnected):
+        if lost:
             self._device_lost()
 
     def _analysis_loop(self) -> None:
         while True:
             with self._wake:
-                while self._mailbox is None and not self._closing:
-                    self._wake.wait()
+                self._wake.wait_for(lambda: self._mailbox is not None or self._recompute or self._closing)
                 if self._closing:
                     return
                 frame, self._mailbox = self._mailbox, None
+                recompute, self._recompute = self._recompute, False
+                number = self._posted
             try:
+                if recompute and self._shown is None:
+                    frame = self.engine.reprocess() or frame or (self.last.frame if self.last else None)
+                if frame is None:
+                    self._nothing_to_do(number)
+                    continue
                 result = self.analyze(frame)
             except Exception as error:
                 log.exception("analysis failed")
+                self._nothing_to_do(number)
                 self._emit("error", error)
                 continue
-            self.last = result
             with self._result_ready:
+                self.last, self._analysed = result, number
                 self._result_count += 1
                 self._result_ready.notify_all()
             self._emit("result", result)
+
+    def _nothing_to_do(self, number: int) -> None:
+        with self._result_ready:
+            self._analysed = number
+            self._result_ready.notify_all()
+
+    @property
+    def pending(self) -> bool:
+        """Something that comes to an end by itself has not done so yet.
+
+        That is a single acquisition, the last record after a stop, or the analysis of a stopped record.
+        It is False during a continuous run and when there is no device to finish the acquisition.
+        """
+        with self._lock:
+            if self._wanted and self._start == "run":
+                return False
+            alive = self._reconnecting is not None or self.state not in _DEAD
+            acquiring = alive and (self._wanted or self._seen in _RUNNING)
+        return acquiring or self._analysed < self._posted
+
+    def wait_idle(self, timeout: float = 5.0) -> bool:
+        """Wait until everything that was asked for so far has been analysed; False if that takes longer."""
+        with self._wake:
+            number = self._posted
+        with self._result_ready:
+            return self._result_ready.wait_for(lambda: self._analysed >= number, timeout)
 
     def wait_for_result(self, timeout: float = 5.0) -> AnalysisResult | None:
         """Block until the next analysed frame."""
@@ -605,7 +891,11 @@ class Instrument:
         with self._wake:
             self._closing = True
             self._wake.notify_all()
+        with self._spectrum_wake:
+            self._spectrum_wake.notify_all()
         self._worker.join(timeout=5)
+        self._spectrum_worker.join(timeout=5)
+        self._join_reconnection(timeout=5)
         self.engine.close()
 
 

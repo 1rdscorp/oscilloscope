@@ -28,14 +28,14 @@ It fires only if the visible part alone already settles the condition.
 The search is lazy and exact: its hits are those of a search through the whole record that
 lie in ``[start, stop)``.  Samples before ``start`` supply the context (how long has this
 pulse lasted?), samples after ``stop`` confirm crossings just before it.  Only video positions
-may differ by a small part of a sample, because the sync level is measured in the vicinity.
+may differ by some ten nanoseconds, because sync level and edges are measured in the vicinity.
 """
 
 from __future__ import annotations
 
 import math
 from collections.abc import Callable
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 
 import numpy as np
 
@@ -52,11 +52,14 @@ from .conditioning import ConditionedSignal, EdgeTrack, schmitt
 from .serial import serial_search
 from .video import video_search
 
-__all__ = ["TriggerInput", "describe", "find_triggers", "level_50_percent", "schmitt"]
+__all__ = ["TriggerInput", "describe", "find_triggers", "hysteresis_width", "level_50_percent", "schmitt"]
 
 #: Smallest total hysteresis with noise reject, in divisions.
 NOISE_REJECT_MIN_DIV = 0.6
+#: Total hysteresis in ADC steps below which the noise of a quiet input would trigger.
+NOISE_STEPS = 8
 
+_TWO_LEVELS = (TriggerType.WINDOW, TriggerType.RUNT, TriggerType.SLOPE)
 _FIRST_SPAN = 1 << 16
 _NONE = np.empty(0)
 
@@ -72,6 +75,15 @@ class TriggerInput:
     signals: dict[str, np.ndarray]  # any subset of CH1 / CH2 / MATHn
     dt: float  # seconds
     volts_per_div: dict[str, float]  # channel units per division, for the hysteresis
+    #: Reduce the hysteresis to half the peak-to-peak value of a signal that is too small for
+    #: it, but not below the noise if ``lsb`` is known.  Only for complete records: of a longer
+    #: signal the result would depend on how it was cut into pieces.
+    adapt_hysteresis: bool = True
+    #: For a signal that lies inside the hysteresis band from its first sample on: the value
+    #: (after coupling) that it had outside the band last, if that is known.
+    before: dict[str, float] = field(default_factory=dict)
+    #: Channel units per ADC step, if known: tells what is only noise.
+    lsb: dict[str, float] = field(default_factory=dict)
 
 
 def find_triggers(
@@ -124,6 +136,19 @@ def _with_enums(s: TriggerSettings) -> TriggerSettings:
     )
 
 
+def hysteresis_width(s: TriggerSettings, units_per_div: float) -> float:
+    """Total hysteresis in channel units that the settings ask for.
+
+    Triggers with two levels use at most half the distance of the levels, because bands that
+    overlapped would let one level's edges overtake the other's.
+    """
+    divisions = max(0.0, s.hysteresis_div)
+    if s.coupling is TriggerCoupling.NOISE_REJECT:
+        divisions = max(2.0 * divisions, NOISE_REJECT_MIN_DIV)
+    width = divisions * abs(units_per_div)
+    return min(width, 0.5 * abs(s.level - s.level2)) if s.type in _TWO_LEVELS else width
+
+
 class _Search:
     """One call of :func:`find_triggers`: the inputs, and the signals after coupling."""
 
@@ -139,25 +164,26 @@ class _Search:
             self._signals[key] = ConditionedSignal(y, self.inp.dt, self.s.coupling)
         return self._signals[key]
 
-    def hysteresis(self, key: str, limit: float = math.inf) -> float:
-        """Total hysteresis in channel units, at most half the peak-to-peak value of the signal."""
+    def hysteresis(self, key: str) -> float:
+        """Total hysteresis in channel units; see :attr:`TriggerInput.adapt_hysteresis`."""
+        wanted = hysteresis_width(self.s, self.inp.volts_per_div.get(key, 0.0))
+        if not self.inp.adapt_hysteresis:
+            return wanted
         signal = self.signal(key)
         assert signal is not None
-        divisions = max(0.0, self.s.hysteresis_div)
-        if self.s.coupling is TriggerCoupling.NOISE_REJECT:
-            divisions = max(2.0 * divisions, NOISE_REJECT_MIN_DIV)
-        elif self.s.coupling is TriggerCoupling.LF_REJECT:
+        if self.s.coupling is TriggerCoupling.LF_REJECT:
             # What the filter leaves of a slow signal is noise.  Measured by that, even noise
             # would be a signal worth triggering on.
             signal = ConditionedSignal(self.inp.signals[key][: self.n], self.inp.dt)
-        wanted = min(divisions * abs(self.inp.volts_per_div.get(key, 0.0)), limit)
-        return min(wanted, 0.5 * signal.span(2.0 * wanted, self.start))
+        smallest = NOISE_STEPS * self.inp.lsb.get(key, 0.0)
+        return min(wanted, max(0.5 * signal.span(2.0 * wanted, self.start), smallest))
 
     def track(self, key: str, level: float, hysteresis: float, look_back: float = 0.0) -> EdgeTrack:
         """Edges of a signal, known from ``look_back`` samples before the search on."""
         signal = self.signal(key)
         assert signal is not None
-        return EdgeTrack(signal, level, hysteresis, self.start - math.ceil(min(look_back, self.start)))
+        origin = self.start - math.ceil(min(look_back, self.start))
+        return EdgeTrack(signal, level, hysteresis, origin, self.inp.before.get(key))
 
     def samples(self, seconds: float) -> float:
         return max(0.0, seconds) / self.inp.dt
@@ -313,8 +339,7 @@ def _nth_edge(search: _Search) -> _Evaluate:
 def _two_levels(search: _Search) -> tuple[EdgeTrack, EdgeTrack]:
     s = search.s
     low, high = sorted((s.level, s.level2))
-    # Bands that overlapped would let one level's edges overtake the other's.
-    hysteresis = search.hysteresis(s.source, limit=0.5 * (high - low))
+    hysteresis = search.hysteresis(s.source)
     return search.track(s.source, low, hysteresis), search.track(s.source, high, hysteresis)
 
 
@@ -484,13 +509,13 @@ def _prepare(search: _Search) -> tuple[_Evaluate | None, int]:
         return _pattern(search), _FIRST_SPAN
     if s.type is TriggerType.SERIAL:
         signals = {key: search.signal(key) for key in search.inp.signals}
-        return serial_search(signals, search.inp.dt, s), _FIRST_SPAN
+        return serial_search(signals, search.inp.dt, s, lsb=search.inp.lsb), _FIRST_SPAN
     signal = search.signal(s.source)
     if signal is None:
         return None, _FIRST_SPAN
     if s.type is TriggerType.VIDEO:
         return video_search(signal, search.inp.dt, s.video_standard, s.video_line, search.start)
-    if s.type in (TriggerType.WINDOW, TriggerType.RUNT, TriggerType.SLOPE) and s.level == s.level2:
+    if s.type in _TWO_LEVELS and s.level == s.level2:
         return None, _FIRST_SPAN
     makers = {
         TriggerType.EDGE: _edge,

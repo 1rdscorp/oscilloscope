@@ -88,6 +88,8 @@ _LOGGED_RESTARTS = 10  # per stream, a bad cable could fill the log
 _BACKLOG_LIMIT = 64 * 1024 * 1024  # bytes waiting for the data callback
 _FULL_SPEED_LIMIT = 800e3  # bytes/s through a USB 1.1 port or hub
 _CALLBACK_TIMEOUT = 10.0  # s that stop() waits for a data callback to return
+_MAX_UPLOADS = 3  # of the firmware, if the scope does not start it
+_START_GRACE = 3.0  # s after an upload in which the scope has left the bus if the firmware runs
 _MAX_SHORT_READS = 64  # while waiting for a stream to start
 
 
@@ -321,12 +323,12 @@ class _Stream:
             self._measuring = False
         self.meter.interrupt()
         self._progress = False
-        self._device._command(Request.START, 0)
+        self._device._switch(False)
         if self._snapshot:
-            self._device._command(Request.START, 1)
+            self._device._switch(True)
         self._transport.start_bulk(self._size, self._count, self._receive, self._end, self._total)
         if not self._snapshot:
-            self._device._command(Request.START, 1)
+            self._device._switch(True)
 
     def _next(self) -> tuple[bytes, bool, bool] | None:
         """The next chunk; None when the stream is to be stopped."""
@@ -418,7 +420,7 @@ class _Stream:
                 if not self._transport.is_present():
                     raise usb_error(UsbFault.NO_DEVICE, "read samples") from exc
                 if failures > _MAX_RESTARTS:
-                    raise
+                    self._device._raise_classified(exc)
                 level = logging.WARNING if self._restarts <= _LOGGED_RESTARTS else logging.DEBUG
                 logger.log(level, "restarting the sample stream: %s", exc)
                 if isinstance(exc, UsbIoError) and exc.fault is UsbFault.STALL:
@@ -495,7 +497,7 @@ class Hantek6022(ScopeDevice):
         """Find the scope, load its firmware if needed (about 2 s) and read the calibration.
 
         May be called again after a disconnect; the last configuration and calibration
-        frequency are restored.  Does nothing if the device is open and still connected.
+        frequency are restored.  Does nothing if the device is open and still :attr:`connected`.
         """
         if self.connected:
             return
@@ -571,14 +573,23 @@ class Hantek6022(ScopeDevice):
             records = load_firmware(model)
         except (OSError, ValueError) as exc:
             raise DeviceError(f"The scope firmware cannot be used: {exc}", "Reinstall this program.") from exc
-        before = {e.location for e in self._running(model)}
-        logger.info("loading firmware into %s at %s", model.name, entry.location)
-        transport = self.backend.open(entry)
-        try:
-            self._upload(transport, upload_plan(records))
-        finally:
-            transport.close()
-        return self._wait_for_firmware(entry, model, before)
+        for _ in range(_MAX_UPLOADS):
+            before = {e.location for e in self._running(self.backend.list_devices({model.running_id}))}
+            logger.info("loading firmware into %s at %s", model.name, entry.location)
+            transport = self.backend.open(entry)
+            try:
+                self._upload(transport, upload_plan(records))
+            finally:
+                transport.close()
+            entry = self._wait_for_firmware(entry, model, before)
+            if self._identify(entry)[1] is FirmwareState.READY:
+                return entry
+            logger.warning("the scope at %s is without firmware again", entry.location)
+        raise DeviceError(
+            "The scope does not start its firmware.",
+            "Unplug it, wait a few seconds and plug it in again. If this happens every time, use another "
+            "USB port or cable.",
+        )
 
     @staticmethod
     def _upload(transport: UsbTransport, plan: Sequence[tuple[int, bytes]]) -> None:
@@ -610,17 +621,30 @@ class Hantek6022(ScopeDevice):
             # The scope leaves the bus at once, often before it has acknowledged the request.
             logger.debug("expected error when the firmware starts: %s", exc)
 
-    def _running(self, model: ScopeModel) -> list[UsbDeviceEntry]:
-        return [e for e in self.backend.list_devices({model.running_id}) if e.bcd == FIRMWARE_BCD]
+    def _running(self, entries: list[UsbDeviceEntry]) -> list[UsbDeviceEntry]:
+        return [e for e in entries if self._identify(e)[1] is FirmwareState.READY]
 
     def _wait_for_firmware(
         self, uploaded: UsbDeviceEntry, model: ScopeModel, before: set[str]
     ) -> UsbDeviceEntry:
+        """The entry of the scope after an upload.
+
+        It is one without firmware if the scope has lost its power for a moment, which happens
+        easily while it is being plugged in, or if it did not start the firmware.
+        """
         start = self.backend.now()
         seen_since: float | None = None
+        left = False
+        ids = {model.running_id, model.loader_id, uploaded.usb_id}
         while True:
-            running = self._running(model)
+            entries = self.backend.list_devices(ids)
+            running = self._running(entries)
             waited = self.backend.now() - start
+            idle = next((e for e in entries if e.location == uploaded.location and e not in running), None)
+            if idle is None:
+                left = True
+            elif idle.accessible and (left or waited > _START_GRACE):
+                return idle
             found = next((e for e in running if e.location == uploaded.location), None)
             if found is None:
                 # Some systems number the ports differently after a re-enumeration.
@@ -649,10 +673,7 @@ class Hantek6022(ScopeDevice):
             raise DeviceDisconnected("The scope is not open.")
         return self._transport
 
-    def _command(self, request: Request, value: int) -> None:
-        self._write(request, 0, bytes([value]))
-
-    def _write(self, request: Request, value: int, data: bytes, timeout_ms: int = 500) -> None:
+    def _send(self, request: Request, value: int, data: bytes, timeout_ms: int = 500) -> None:
         """Vendor request, repeated after a timeout because all of them are idempotent."""
         transport = self._require_transport()
         for attempt in range(_COMMAND_ATTEMPTS):
@@ -660,20 +681,56 @@ class Hantek6022(ScopeDevice):
                 return transport.control_write(request, value, data, timeout_ms)
             except UsbIoError as exc:
                 if exc.fault is not UsbFault.TIMEOUT or attempt == _COMMAND_ATTEMPTS - 1:
-                    self._raise_classified(exc)
+                    raise
+
+    def _switch(self, sampling: bool) -> None:
+        """Start or stop sampling; the caller finds out what an error means."""
+        self._send(Request.START, 0, bytes([sampling]))
+
+    def _write(self, request: Request, value: int, data: bytes, timeout_ms: int = 500) -> None:
+        try:
+            self._send(request, value, data, timeout_ms)
+        except UsbIoError as exc:
+            self._raise_classified(exc)
+
+    def _command(self, request: Request, value: int) -> None:
+        self._write(request, 0, bytes([value]))
 
     def _raise_classified(self, error: DeviceError) -> NoReturn:
         """Raise ``error``, or DeviceDisconnected if that is the real reason.
 
         Windows often reports an unplugged device as a general failure.
         """
-        if self._transport is not None and not self._transport.is_present():
+        if self._transport is not None and not self._reachable(self._transport):
             raise usb_error(UsbFault.NO_DEVICE, "reach the scope") from error
         raise error
 
+    @staticmethod
+    def _reachable(transport: UsbTransport) -> bool:
+        """Whether the scope is there and takes requests.
+
+        If it has dropped off the bus for a moment it is listed as before, but nothing reaches
+        it through the old handle any more: then the transport is given up.
+        """
+        if not transport.is_present():
+            return False
+        for _ in range(_COMMAND_ATTEMPTS):
+            try:
+                transport.control_write(Request.START, 0, b"\x00")
+                return True
+            except UsbIoError as exc:
+                logger.debug("the scope does not take requests: %s", exc)
+            except DeviceDisconnected:
+                break
+        transport.lost = True
+        return False
+
     @property
     def connected(self) -> bool:
-        """Whether the opened scope is still on the bus.  Does not disturb a stream."""
+        """Whether the opened scope is still on the bus.  Does not disturb a stream.
+
+        A scope that was away for a moment only counts as gone once a request has failed.
+        """
         return self._transport is not None and self._transport.is_present()
 
     # -- configuration -----------------------------------------------------------------
@@ -759,7 +816,7 @@ class Hantek6022(ScopeDevice):
         stream.stop()
         if self._transport is not None:
             try:
-                self._command(Request.START, 0)
+                self._switch(False)
             except DeviceError as exc:
                 logger.debug("cannot stop sampling: %s", exc)
         self._statistics = stream.statistics

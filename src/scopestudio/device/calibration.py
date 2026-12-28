@@ -50,7 +50,7 @@ _WINDOW_SECONDS = 0.1  # five periods of 50 Hz, six of 60 Hz
 _SETTLE_SECONDS = 0.1  # after a change of the range
 _HIGH_SPEED_BLOCK = 16384
 _MAX_SPREAD = 10.0  # counts, for 99.8 % of the samples
-_MAX_DRIFT = 1.0  # counts between the 100 ms averages
+_MAX_DRIFT = 1.0  # counts between the 100 ms averages, and between the two measurements
 _MIN_REFERENCE_COUNTS = 40.0
 _NO_DATA_SECONDS = 3.0
 
@@ -510,6 +510,9 @@ class OffsetCalibrator(_Calibrator):
     def run(self) -> OffsetReport:
         """Measure all ranges.  Ranges that fail a check are reported but not accepted.
 
+        With ``verify`` (constructor) all ranges are measured once more at the end.  A channel
+        whose input does not look the same then is not accepted at all.
+
         Raises DeviceError if the device fails and CalibrationCancelled after :meth:`cancel`.
         """
         calibration = copy.deepcopy(self._device.calibration)
@@ -535,15 +538,11 @@ class OffsetCalibrator(_Calibrator):
                     )
                 )
         if self._verify:
+            repeated: list[_Reading] = []  # in the order of ``results``
             for i, (gain, fast) in enumerate(steps, len(steps)):
                 self._report(i / total, f"Checking the {_range_text(gain)}{_speed_text(fast)}")
-                readings = self._read(gain, fast, min(3, self._averages))
-                results = [
-                    replace(r, residual=readings[r.channel].mean - 128.0 - r.offset)
-                    if (r.gain_code, r.high_speed) == (gain, fast)
-                    else r
-                    for r in results
-                ]
+                repeated += self._read(gain, fast, min(3, self._averages)).values()
+            results = _verified(results, repeated)
         self._report(1.0, "Finished")
         return OffsetReport(sorted(results, key=lambda r: (r.channel, r.high_speed, r.gain_code)))
 
@@ -573,6 +572,28 @@ def _zero_problem(channel: str, gain: int, reading: _Reading) -> str:
         volts = (reading.mean - 128.0) / COUNTS_PER_VOLT[gain]
         return f"{where}: there is a voltage of about {volts:.3g} V at the input. Connect it to ground."
     return ""
+
+
+def _verified(results: list[OffsetResult], repeated: list[_Reading]) -> list[OffsetResult]:
+    """``results`` judged by a second reading of each of them.
+
+    If a range that looked good does not give the same again, something was connected or
+    disconnected meanwhile.  Nobody knows which of the two states was the grounded one, and other
+    ranges may have been measured twice in the wrong one, so this spoils the whole channel.
+    """
+    results = [
+        replace(r, residual=again.mean - 128.0 - r.offset) for r, again in zip(results, repeated, strict=True)
+    ]
+    changed = {
+        r.channel
+        for r, again in zip(results, repeated, strict=True)
+        if r.accepted and (abs(r.residual) > _MAX_DRIFT or _zero_problem(r.channel, r.gain_code, again))
+    }
+    text = "{}: the input changed during the measurement. Connect it to ground and measure again."
+    return [
+        replace(r, problem=text.format(r.channel)) if r.accepted and r.channel in changed else r
+        for r in results
+    ]
 
 
 @dataclass(frozen=True)

@@ -15,6 +15,9 @@ Lines are numbered as in the standards: line 1 starts with the first broad pulse
 
 The field trigger fires at the leading edge of the first broad pulse.  Progressive sources
 (240p/288p) send only odd fields.
+
+Faster signals are averaged down to about 4 MS/s first.  Behind the 1 MHz low pass nothing is
+lost by that: the edges move by less than 20 ns, and it saves most of the work.
 """
 
 from __future__ import annotations
@@ -29,11 +32,15 @@ from .conditioning import ConditionedSignal, schmitt
 ANY_LINE, ODD_FIELD, EVEN_FIELD = 0, -1, -2
 
 _LUMA_CORNER_HZ = 1e6  # passes the sync edges, removes the colour carrier and noise
+_ANALYSIS_RATE = 4e6  # samples per second that are enough for the sync edges
 # Pulse widths in seconds: limits between equalising, line and broad pulses.
 _WIDTHS = np.array((1.0e-6, 3.5e-6, 8.0e-6, 15e-6, 35e-6))
 _EQUALISING, _LINE, _BROAD = 1, 2, 4  # intervals of _WIDTHS
 _PORCH_DELAY = 4e-6  # from the end of a line sync pulse to the back porch behind the colour burst
 _MAX_DT = 1e-6  # an equalising pulse must span at least two samples
+_PROBE_LINES = 100  # that tell the polarity of a long record
+_CLEAR_SCORE = 0.9
+_MIN_SHARE = 0.1  # of the lines in the record that must have a recognisable sync pulse
 
 
 @dataclass(frozen=True)
@@ -75,6 +82,11 @@ class VideoSync:
         v = self.vertical
         return self.position[v[(self.half_line[v] % 2 == 0) == odd]]
 
+    def counted_from(self, start: float) -> bool:
+        """Is there a vertical sync before all pulses behind ``start``, to count lines from?"""
+        later = np.flatnonzero(self.position >= start)
+        return bool(self.vertical.size and later.size and self.vertical[0] <= later[0])
+
     def line(self, number: int, standard: VideoStandard) -> np.ndarray:
         """Starts of line ``number`` (1 .. 625 or 525).
 
@@ -95,15 +107,40 @@ def separate_sync(y: np.ndarray, dt: float, standard: VideoStandard) -> VideoSyn
     """Find and classify the sync pulses; ``None`` if ``y`` is no composite video signal."""
     if dt > _MAX_DT or len(y) * dt < 3 * standard.line_s:
         return None
+    step = max(1, int(1.0 / (dt * _ANALYSIS_RATE) * (1 + 1e-9)))
+    if step > 1:
+        sync = _separate_sync(_averaged(y, step), step * dt, standard)
+        if sync is not None:
+            sync.position = sync.position * step + 0.5 * (step - 1)
+        return sync
+    return _separate_sync(y, dt, standard)
+
+
+def _averaged(y: np.ndarray, step: int) -> np.ndarray:
+    """Means of ``step`` consecutive samples; an incomplete last group is dropped."""
+    count = len(y) // step
+    y = np.asarray(y)[: count * step]
+    total = y[0::step].astype(np.result_type(y.dtype, np.float32))
+    for k in range(1, step):
+        total += y[k::step]
+    return total / step
+
+
+def _separate_sync(y: np.ndarray, dt: float, standard: VideoStandard) -> VideoSync | None:
     luma = ConditionedSignal.lowpass(y, dt, min(_LUMA_CORNER_HZ, 0.25 / dt)).read(0, len(y))
     good = np.isfinite(luma)
     if not good.all():
         if not good.any():
             return None
         luma = np.where(good, luma, np.median(luma[good]))
-    candidates = (_sync_pulses(z, dt, standard) for z in (luma, -luma))
-    best = max(candidates, key=lambda c: c[0])
-    score, position, kind = best
+    polarities = [luma, -luma]
+    probe = round(_PROBE_LINES * standard.line_s / dt)
+    if len(luma) > 4 * probe:
+        scores = [_sync_pulses(z[:probe], dt, standard)[0] for z in polarities]
+        if max(scores) > _CLEAR_SCORE:
+            polarities = [polarities[int(np.argmax(scores))]]
+    candidates = (_sync_pulses(z, dt, standard) for z in polarities)
+    score, position, kind = max(candidates, key=lambda c: c[0])
     return _count_half_lines(position, kind, dt, standard) if score >= 0.5 else None
 
 
@@ -133,7 +170,8 @@ def _sync_pulses(z: np.ndarray, dt: float, standard: VideoStandard) -> tuple[flo
     keep = np.isin(kind, (_EQUALISING, _LINE, _BROAD))
     starts, kind = starts[keep], kind[keep]
     distance = np.diff(starts[kind == _LINE]) * dt / standard.line_s
-    if distance.size < 2:
+    # A few pulses of noise among hundreds of lines may have whole distances by chance.
+    if distance.size < max(2, _MIN_SHARE * len(z) * dt / standard.line_s):
         return nothing
     whole = np.abs(distance - np.rint(distance)) < np.clip(0.03 * distance, 0.03, 0.1)
     return float(np.mean(whole & (distance > 0.5))), starts, kind
@@ -183,18 +221,21 @@ def video_search(
     """Prepare a video trigger search; see ``_prepare`` in :mod:`.engine`.
 
     ``line``: 0 any line, -1 odd field, -2 even field, n line n.  Only the video around the
-    searched part is looked at: some lines for the pulse structure, and a whole field on both
-    sides if lines have to be counted from a vertical sync.
+    searched part is looked at: some lines on both sides for the pulse structure, and if lines have
+    to be counted, a whole field before it, or behind it if there is no vertical sync before.
     """
     standard = video_standard(standard_name)
     few_lines = 20 * standard.line_s / dt
     field = 0.5 * standard.lines * standard.line_s / dt
-    around = few_lines + field if line > 0 else few_lines
+    before = few_lines + field if line > 0 else few_lines
     span = few_lines if line == ANY_LINE else field
 
     def evaluate(end: int) -> np.ndarray:
-        a, b = max(0, int(start - around)), min(signal.size, int(end + around) + 1)
+        a, b = max(0, int(start - before)), min(signal.size, int(end + few_lines) + 1)
         sync = separate_sync(signal.read(a, b), dt, standard)
+        if line > 0 and b < signal.size and sync is not None and not sync.counted_from(start - a):
+            b = min(signal.size, int(end + few_lines + field) + 1)
+            sync = separate_sync(signal.read(a, b), dt, standard)
         if sync is None:
             return np.empty(0)
         if line == ANY_LINE:

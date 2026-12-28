@@ -40,17 +40,19 @@ import numpy as np
 from .. import APP_NAME
 from ..core.types import Frame, ScopeSettings, Trace
 from ..core.units import parse_si
-from .exporters import JSON_FORMAT, WAV_TAG
+from .exporters import JSON_FORMAT, WAV_TAG, quote_cell
 from .paths import FileError, read_error
 from .session import (
     DAMAGED,
     MAX_SAMPLES,
+    MAX_TOTAL_BYTES,
     frame_from_info,
     load_session,
     read_npy,
     read_npy_stream,
     settings_from_json,
     trace_from_info,
+    unpacked_size,
 )
 
 log = logging.getLogger(__name__)
@@ -91,6 +93,9 @@ class _Signal:
     unit: str = "V"
     y_min: np.ndarray | None = None
     y_max: np.ndarray | None = None
+    label: str = ""
+    clipped_low: bool = False
+    clipped_high: bool = False
 
 
 def load_any(path: str | os.PathLike[str], options: ImportOptions | None = None) -> Frame:
@@ -204,9 +209,11 @@ def _frame(signals: Sequence[_Signal], path: Path, notices: list[str], **info: A
             dt=signal.dt,
             t0=signal.t0,
             unit=signal.unit,
-            label="" if signal.name.upper() == key else signal.name,
+            label=signal.label if signal.name.upper() == key else signal.name,
             y_min=signal.y_min,
             y_max=signal.y_max,
+            clipped_low=signal.clipped_low,
+            clipped_high=signal.clipped_high,
         )
     order = {key: i for i, key in enumerate(_KEYS)}
     traces = dict(sorted(traces.items(), key=lambda item: order.get(item[0], len(order))))
@@ -350,7 +357,8 @@ def _load_npz(path: Path, options: ImportOptions) -> Imported:
     variables: dict[str, np.ndarray] = {}
     info = None
     with zipfile.ZipFile(path) as archive:
-        for name in archive.namelist():
+        unpacked_size(archive, path, MAX_TOTAL_BYTES)
+        for name in dict.fromkeys(archive.namelist()):
             if name == "info_json.npy":
                 info = _own_info(str(read_npy(archive, name, "U")))
             elif name.endswith(".npy"):
@@ -583,11 +591,12 @@ def _load_wav(path: Path, _options: ImportOptions) -> Imported:
         for index, entry in enumerate(own["channels"]):
             # Values are stored as a fraction of full scale 32767 (16 bit) or as they are.
             values = samples[:, index] * np.float32(entry["scale"] * (32768.0 if code == 1 else 1.0))
-            signals.append(_Signal(str(entry["name"]), values, dt, own["t0"], str(entry["unit"])))
-        frame = _frame(signals, path, notices := [], wall_time=own["acquired"])
-        for trace, entry in zip(frame.traces.values(), own["channels"], strict=False):
-            if trace.name == entry["name"]:
-                trace.label = str(entry.get("label", ""))
+            signal = _Signal(entry["name"], values, dt, own["t0"], entry["unit"])
+            signal.label = str(entry.get("label", ""))
+            signal.clipped_low = entry.get("clipped_low") is True
+            signal.clipped_high = entry.get("clipped_high") is True
+            signals.append(signal)
+        frame = _frame(signals, path, notices := [], wall_time=own["acquired"], overrun=own["overrun"])
         return Imported(frame, "WAV audio", notices)
     names = {1: ["Mono"], 2: ["Left", "Right"]}.get(channels, [f"Channel {i + 1}" for i in range(channels)])
     signals = [_Signal(names[i], np.ascontiguousarray(samples[:, i]), 1.0 / rate) for i in range(channels)]
@@ -664,7 +673,9 @@ def _wav_info(comment: bytes) -> dict[str, Any] | None:
         return None
     if not (info["dt"] > 0 and all(math.isfinite(v) for v in info.values())):
         return None
-    return {**info, "channels": entries} if all(math.isfinite(c["scale"]) for c in entries) else None
+    if not all(math.isfinite(c["scale"]) for c in entries):
+        return None
+    return {**info, "channels": entries, "overrun": data.get("overrun") is True}
 
 
 # --------------------------------------------------------------------------------------
@@ -676,6 +687,7 @@ def _load_sigrok(path: Path, options: ImportOptions) -> Imported:
     """Session versions 1 and 2, read as in libsigrok's ``session_file.c`` and ``session_driver.c``."""
     notices: list[str] = []
     with zipfile.ZipFile(path) as archive:
+        unpacked_size(archive, path, MAX_TOTAL_BYTES)
         if (version := archive.read("version").strip()) not in (b"1", b"2"):
             raise FileError(
                 f"Version {version[:8].decode('ascii', 'replace')} of sigrok sessions is unknown."
@@ -702,7 +714,8 @@ def _load_sigrok(path: Path, options: ImportOptions) -> Imported:
         dt = 1.0 / rate if rate > 0 else _interval(options, path)
         extra = meta["global"] if meta.has_section("global") else {}
         t0 = _float(extra.get("scopestudio t0", ""), 0.0)
-        units = _json_list(extra.get("scopestudio units", ""))
+        units = [str(unit) for unit in _json(extra.get("scopestudio units", ""), list)]
+        flags = _json(extra.get("scopestudio flags", ""), dict)
         probes = int(_float(device.get("total probes", ""), 0))
         names = set(archive.namelist())
 
@@ -732,7 +745,12 @@ def _load_sigrok(path: Path, options: ImportOptions) -> Imported:
             if _OWN_KEY.match(key):
                 signal.name = key
                 notices += [f"{key} is {label}."] if label else []
-    return Imported(_frame(analog + logic, path, notices), "sigrok session", notices)
+        clipped = flags.get("clipped")
+        for signal, pair in zip(analog, clipped if isinstance(clipped, list) else (), strict=False):
+            if isinstance(pair, list) and len(pair) == 2:
+                signal.clipped_low, signal.clipped_high = pair[0] is True, pair[1] is True
+    frame = _frame(analog + logic, path, notices, overrun=flags.get("overrun") is True)
+    return Imported(frame, "sigrok session", notices)
 
 
 def _numbered(section: Mapping[str, str], prefix: str) -> list[tuple[int, str]]:
@@ -768,12 +786,13 @@ def _float(text: str, default: float) -> float:
     return value if math.isfinite(value) else default
 
 
-def _json_list(text: str) -> list[str]:
+def _json(text: str, kind: type) -> Any:
+    """The value in ``text`` if it is a ``kind``, else an empty one."""
     try:
         data = json.loads(text)
-    except ValueError:
-        return []
-    return [str(v) for v in data] if isinstance(data, list) else []
+    except (ValueError, RecursionError):
+        return kind()
+    return data if isinstance(data, kind) else kind()
 
 
 # --------------------------------------------------------------------------------------
@@ -809,8 +828,9 @@ _PLAIN_UNITS = (
 _PREFIX = {"n": 1e-9, "u": 1e-6, "\N{MICRO SIGN}": 1e-6, "\N{GREEK SMALL LETTER MU}": 1e-6, "m": 1e-3, "k": 1e3, "M": 1e6}  # fmt: skip
 _COLUMN = re.compile(r"^(?P<name>.*?)\s*(?:\((?P<a>[^()]*)\)|\[(?P<b>[^\[\]]*)\]|\s/\s*(?P<c>[^/\s]+)|\bin\s+(?P<d>\S+))\s*$")  # fmt: skip
 _TIME_COLUMN = re.compile(
-    r"^(x|t|time|times|zeit|temps|tiempo|tempo|second|seconds|timebase)\b", re.IGNORECASE
+    r"^(x|t|time|times|zeit|temps|tiempo|tempo|second|seconds|timebase|elapsed)\b", re.IGNORECASE
 )
+_SPECTRUM_COLUMN = re.compile(r"^(f|freq|frequency)$", re.IGNORECASE)
 _INDEX_COLUMN = re.compile(r"^(x|n|nr|no|index|sample|samples|sequence|point|points|#)\b\.?$", re.IGNORECASE)
 _STEP_KEY = re.compile(
     r"\b(sample|sampling|time|horizontal|record|x)\s*(interval|increment|step|period)$"
@@ -936,22 +956,31 @@ class _Header:
     dt: float = 0.0
     t0: float | None = None
     settings: ScopeSettings | None = None
+    axes: set[int] | None = None  # the time columns; None in files of other programs: they are guessed
 
 
-def _split_unit(text: str) -> tuple[str, float] | None:
-    """``"mV" -> ("V", 0.001)``; None if ``text`` is no unit."""
+def _split_unit(text: str, name: str = "", first: bool = False) -> tuple[str, float] | None:
+    """``"mV" -> ("V", 0.001)``; None if ``text`` is no unit.
+
+    ``name`` of the column, and whether it is the ``first`` one, tell seconds from siemens, and
+    minutes from a minimum.
+    """
     text = text.strip().strip("()[]")
-    if text.lower() in _UNIT_WORDS:
-        return _UNIT_WORDS[text.lower()]
+    time = bool(_TIME_COLUMN.match(name))
+    if (word := text.lower()) in _UNIT_WORDS:
+        return _UNIT_WORDS[word] if time or first or word not in ("min", "h") else None
+    found = None
     for unit in _PLAIN_UNITS:
-        if text.lower() == unit.lower():
-            return ("s" if unit == "S" else unit), 1.0
-        if text[1:] == unit and text[0] in _PREFIX:
-            return ("s" if unit == "S" else unit), _PREFIX[text[0]]
-    return None
+        if text == unit:
+            found = unit, 1.0
+        elif text[1:] == unit and text[0] in _PREFIX:
+            found = unit, _PREFIX[text[0]]
+    if found is None:
+        found = next(((unit, 1.0) for unit in _PLAIN_UNITS if unit.lower() == text.lower()), None)
+    return ("s", found[1]) if found and found[0] == "S" and time else found
 
 
-def _parse_column(title: str) -> tuple[str, tuple[str, float] | None]:
+def _parse_column(title: str, first: bool = False) -> tuple[str, tuple[str, float] | None]:
     """``"CH1 (mV)" -> ("CH1", ("V", 0.001))``, also ``CH1 / V``, ``t in ms``, ``V(out)``."""
     title = title.strip().strip('"').strip()
     simulator = re.match(r"^([VI])\(.+\)$", title, re.IGNORECASE)
@@ -963,9 +992,10 @@ def _parse_column(title: str) -> tuple[str, tuple[str, float] | None]:
     m = _COLUMN.match(title)
     if m and m.group("name"):
         text = next(g for g in (m.group("a"), m.group("b"), m.group("c"), m.group("d")) if g is not None)
-        unit = _split_unit(text)
+        name = m.group("name").strip()
+        unit = _split_unit(text, name, first)
         if unit or not m.group("d"):
-            return m.group("name").strip(), unit or (text.strip(), 1.0)
+            return name, unit or (text.strip(), 1.0)
     return title, None
 
 
@@ -977,7 +1007,7 @@ def _quantity(text: str) -> float | None:
     number, suffix = m.group(1).replace(",", "."), m.group(2)
     suffix = re.sub(r"(sa/s|s/s|samples/s|sps|hz|sec|s)$", "", suffix, flags=re.IGNORECASE)
     try:
-        return parse_si(f"{number}{suffix}")
+        return parse_si(f"{number}{suffix}", "s")
     except ValueError:
         return float(number)
 
@@ -1023,6 +1053,53 @@ def _settings_from_text(text: str) -> ScopeSettings | None:
     return None
 
 
+def _own_header(lines: Sequence[str], layout: _Layout, log: bool) -> _Header | None:
+    """Header of our own CSV and TSV files and measurement logs, None if the file is none of them.
+
+    Their titles are taken literally: only what is called a time is one, and every unit stays as it is.
+    """
+    facts: dict[str, str] = {}
+    for line in lines:
+        # A spreadsheet appends empty cells to a comment, and quotes it if it contains the separator.
+        if line.startswith('"# '):
+            line = layout.split(line)[0]
+        if line.startswith("# "):
+            name, found, value = line[2:].rstrip(layout.separator).partition(": ")
+        else:
+            name, found, value = line.partition("\t")
+            value = _unquote(value.strip())
+        if found:
+            facts.setdefault(name.strip().lower(), value.strip())
+    last = next((line for line in reversed(lines) if line.strip()), "#")
+    if last.startswith("#") or not (log or facts.get("program", "").startswith(APP_NAME)):
+        return None
+    header = _Header(facts=facts, axes=set())
+    titles = layout.split(last) if layout.fields > 1 else [last]
+    for index, title in enumerate(map(_unquote, titles)):
+        unit = ""
+        if title.endswith(")") and " (" in title:
+            # The name of a logged value may have parentheses, the name of a trace has none.
+            parts = title[:-1].rpartition(" (") if log else title[:-1].partition(" (")
+            title, _, unit = parts
+        header.names.append(title)
+        header.units.append((unit, 1.0))
+        is_time = index == 0 if log else unit == "s" and re.fullmatch(r"Time( \d+)?", title)
+        if is_time:
+            header.axes.add(index)
+    header.dt = _quantity(facts.get("sample interval", "")) or 0.0
+    header.t0 = _quantity(facts.get("start time", ""))
+    if m := re.search(r"\{.*\}", facts.get("settings", "")):
+        header.settings = _settings_from_text(m.group())
+    return header
+
+
+def _unquote(cell: str) -> str:
+    """Inverse of :func:`~scopestudio.io.exporters.quote_cell`."""
+    if len(cell) > 1 and cell[0] == cell[-1] == '"':
+        cell = cell[1:-1].replace('""', '"')
+    return cell[1:] if cell[:1] == "'" and cell[1:2] in ("=", "+", "-", "@") else cell
+
+
 def _name_columns(header: _Header, rows: list[list[str]], layout: _Layout) -> None:
     """Column titles are in the last row above the data, units in the title or in a row of their own."""
     rows = [row for row in rows if any(row)]
@@ -1030,21 +1107,23 @@ def _name_columns(header: _Header, rows: list[list[str]], layout: _Layout) -> No
         return
     last = rows[-1]
     words = [f for f in last if f]
-    units = [_split_unit(f) for f in words if not re.fullmatch(_NUMBER, f)]
+    units = [_split_unit(f, first=True) for f in words if not re.fullmatch(_NUMBER, f)]
     names = last
-    unit_row: list[tuple[str, float] | None] = []
+    unit_row: list[str] = []
     if units and all(units) and len(rows) > 1 and any(rows[-2]):
-        unit_row = [_split_unit(f) if f else None for f in last]
+        unit_row = last
         names = rows[-2]
         if names and names[0].lower() == "source":  # Siglent
             names = ["time", *names[1:]]
     if len([n for n in names if n]) < min(2, layout.fields) or len(names) > layout.fields + 4:
         return
-    parsed = [_parse_column(n) for n in names]
+    parsed = [_parse_column(n, first=i == 0) for i, n in enumerate(names)]
     header.names = [name for name, _ in parsed]
-    inline = [unit for _, unit in parsed]
-    unit_row += [None] * (len(parsed) - len(unit_row))
-    header.units = [a or b or ("", 1.0) for a, b in zip(inline, unit_row, strict=False)]
+    unit_row = unit_row + [""] * (len(parsed) - len(unit_row))
+    header.units = [
+        inline or (_split_unit(below, name, first=i == 0) if below else None) or ("", 1.0)
+        for i, ((name, inline), below) in enumerate(zip(parsed, unit_row, strict=False))
+    ]
     lower = [n.lower() for n in header.names]
     if "increment" in lower and "start" in lower:  # Rigol: the values are one row below the titles
         for name in ("start", "increment"):
@@ -1081,7 +1160,14 @@ def _read_numbers(lines: list[str], layout: _Layout, notices: list[str]) -> np.n
         source = [line.replace(",", ".") for line in lines]
     # Rigol fills columns that are used only in the header with empty cells.
     probe = [layout.split(line) for line in lines[:: max(1, len(lines) // 200)]]
-    used = [i for i in range(layout.fields) if any(i < len(row) and row[i] for row in probe)]
+    empty = [i for i in range(layout.fields) if not any(i < len(row) and row[i] for row in probe)]
+    if empty:  # or a value that could rarely be measured, which the probe has missed
+        for line in lines:
+            row = layout.split(line)
+            empty = [i for i in empty if i >= len(row) or not row[i]]
+            if not empty:
+                break
+    used = [i for i in range(layout.fields) if i not in empty]
     try:
         with warnings.catch_warnings():
             warnings.simplefilter("ignore")
@@ -1137,7 +1223,7 @@ def _load_text(path: Path, options: ImportOptions) -> Imported:
         notices.append(f"Only the first of {len(steps)} simulation runs was read.")
     if lines and re.match(r"Freq\.?\s", lines[0]):
         raise FileError(f"{path.name} is a frequency response, not a waveform.")
-    lines = _without_log_columns(lines)
+    lines, log = _without_log_columns(lines)
     layout = _find_layout(lines, options)
     if layout is None:
         raise FileError(
@@ -1151,50 +1237,96 @@ def _load_text(path: Path, options: ImportOptions) -> Imported:
         )
         data, header = table[:, 3:5], _Header(names=["time", "CH1"], units=[("s", 1.0), ("V", 1.0)])
     else:
-        header = _read_header(lines[: layout.start], layout)
+        above = lines[: layout.start]
+        header = _own_header(above, layout, log) or _read_header(above, layout)
         data = _read_numbers(lines[layout.start :], layout, notices)
-    signals = _signals_from_table(path, data, header, options, notices)
+        if log:
+            data = _until_restart(data, notices)
+    signals = _signals_from_table(path, data, header, options, notices, envelopes=not log)
+    if header.axes is not None:
+        # Without a direction, as older versions wrote it, both are meant.
+        marks = re.findall(r"(\w+)((?: low| high)*)", header.facts.get("clipped", ""))
+        clipped = {name: words.split() or ["low", "high"] for name, words in marks}
+        for signal in signals:
+            signal.label = header.facts.get(f"{signal.name.lower()} label", "")
+            signal.clipped_low = "low" in clipped.get(signal.name, ())
+            signal.clipped_high = "high" in clipped.get(signal.name, ())
     frame = _frame(signals, path, notices)
     frame.settings = header.settings
+    frame.overrun = header.axes is not None and "warning" in header.facts
     if (acquired := _wall_time(header.facts.get("acquired", ""))) is not None:
         frame.wall_time = acquired
     frame.triggered = header.facts.get("triggered") == "yes"
-    for key, trace in frame.traces.items():
-        trace.label = header.facts.get(f"{key.lower()} label", trace.label)
     return Imported(frame, "text table", notices, header.settings)
 
 
-def _without_log_columns(lines: list[str]) -> list[str]:
-    """Files of our measurement logger: drop date, Unix time and alarm texts, keep the elapsed time."""
+def _without_log_columns(lines: list[str]) -> tuple[list[str], bool]:
+    """Files of our measurement logger: drop date, Unix time and alarm texts, keep the elapsed time.
+
+    Returns the lines and whether they are such a file.
+    """
     start = next((i for i, line in enumerate(lines[:200]) if line and not line.startswith("#")), 0)
     m = re.match(r"Local time(.)Elapsed \(s\)\1Unix time \(s\)\1", lines[start]) if lines else None
     if m is None:
-        return lines
-    rows = list(csv.reader(lines[start:], delimiter=m.group(1)))
-    stop = len(rows[0]) - (rows[0][-1] == "Alarms")
-    return [m.group(1).join([row[1], *row[3:stop]]) for row in rows if len(row) >= stop]
+        return lines, False
+    separator = m.group(1)
+    titles, *rows = csv.reader(lines[start:], delimiter=separator)
+    stop = len(titles) - (titles[-1] == "Alarms")
+    kept = [separator.join(quote_cell(title, separator) for title in [titles[1], *titles[3:stop]])]
+    kept += [separator.join([row[1], *row[3:stop]]) for row in rows if len(row) >= stop]
+    return kept, True
+
+
+def _until_restart(data: np.ndarray, notices: list[str]) -> np.ndarray:
+    """The rows of a log before its elapsed time jumps back, as after a change of the PC clock."""
+    known = np.flatnonzero(np.isfinite(data[:, 0]))
+    back = np.flatnonzero(np.diff(data[known, 0]) < 0)
+    if not len(back):
+        return data
+    stop = int(known[back[0] + 1])
+    notices.append(f"{len(data) - stop} rows were left out, because the elapsed time starts again there.")
+    return data[:stop]
 
 
 def _signals_from_table(
-    path: Path, data: np.ndarray, header: _Header, options: ImportOptions, notices: list[str]
+    path: Path,
+    data: np.ndarray,
+    header: _Header,
+    options: ImportOptions,
+    notices: list[str],
+    *,
+    envelopes: bool = True,
 ) -> list[_Signal]:
     columns = data.shape[1]
     names = (header.names + [""] * columns)[:columns]
     units = (header.units + [("", 1.0)] * columns)[:columns]
-    # OpenHantek appends the spectrum: "f / Hz", "CH1 / dB".
-    spectrum = next((i for i, (u, _) in enumerate(units) if i and u == "Hz"), columns)
-    usable = [i for i in range(spectrum) if np.isfinite(data[:, i]).any()]
-    usable = [i for i in usable if names[i].lower() not in ("start", "increment")]
+    filled = np.isfinite(data).any(axis=0)
+    own = header.axes is not None
+    spectra = [i for i in range(columns - 1) if _begins_spectrum(names[i], units[i][0], data[:, i])]
+    if spectra[:1] == [0]:
+        raise FileError(f"{path.name} holds a spectrum, not a waveform.")
+    if own:
+        usable = [i for i in range(columns) if filled[i] or (names[i] and i not in header.axes)]
+    else:
+        end = spectra[0] if spectra else columns
+        usable = [i for i in range(end) if filled[i] and names[i].lower() not in ("start", "increment")]
+        if spectra:
+            notices.append(f"The spectrum in the last {columns - end} columns was left out.")
     if not usable:
         raise FileError(f"{path.name} holds no waveform.")
+    # "CH1 min" and "CH1 max" belong to "CH1", but one of them alone is a signal like any other.
+    bases = {n for n in names if envelopes and f"{n} min" in names and f"{n} max" in names}
 
     signals: list[_Signal] = []
     axis: tuple[float, float, np.ndarray | None, np.ndarray | None] | None = None
     for position, index in enumerate(usable):
         column = data[:, index]
-        is_time, scale = _time_role(
-            names[index], units[index], column, first=position == 0, alone=len(usable) == 1
-        )
+        if own:
+            is_time, scale = index in header.axes, 1.0
+        else:
+            is_time, scale = _time_role(
+                names[index], units[index], column, first=position == 0, alone=len(usable) == 1
+            )
         if is_time:
             axis = _axis_from_column(column, scale, header, options, path, notices)
             continue
@@ -1202,7 +1334,11 @@ def _signals_from_table(
             dt = header.dt or _interval(options, path)
             axis = (header.t0 or 0.0, dt, None, None)
         t0, dt, grid, stamps = axis
-        length = int(np.flatnonzero(np.isfinite(column))[-1]) + 1
+        if own and stamps is not None:
+            length = len(stamps)  # there is a time for every sample, even for an undefined one
+        else:
+            known = np.flatnonzero(np.isfinite(column))
+            length = int(known[-1]) + 1 if len(known) else len(column)
         y = column[:length]
         if grid is not None and stamps is not None:
             y = np.interp(grid, stamps[: len(y)], y[: len(stamps)])
@@ -1211,7 +1347,7 @@ def _signals_from_table(
         name = names[index] or f"Column {index + 1}"
         base, _, what = name.rpartition(" ")
         partner = next((s for s in signals if s.name == base), None)
-        if what in ("min", "max") and partner is not None and len(partner.y) == len(y):
+        if base in bases and what in ("min", "max") and partner is not None and len(partner.y) == len(y):
             setattr(partner, f"y_{what}", y)
             continue
         signals.append(_Signal(name, y, dt, t0, unit if header.names else "V"))
@@ -1220,8 +1356,20 @@ def _signals_from_table(
     for signal in signals:
         if signal.y_min is None or signal.y_max is None:
             signal.y_min = signal.y_max = None
-        signal.unit = signal.unit or ("V" if _OWN_KEY.match(signal.name.upper()) else "")
+        if not own and not signal.unit and _OWN_KEY.match(signal.name.upper()):
+            signal.unit = "V"
     return signals
+
+
+def _begins_spectrum(name: str, unit: str, column: np.ndarray) -> bool:
+    """Is this column a frequency axis?  OpenHantek appends the spectrum: ``f / Hz``, ``CH1 / dB``."""
+    if unit != "Hz" or not _SPECTRUM_COLUMN.match(name):
+        return False
+    known = column[np.isfinite(column)]
+    if not _increases(known):
+        return False
+    even = np.linspace(known[0], known[-1], len(known))
+    return bool(np.abs(known - even).max() <= 0.75 * (even[1] - even[0]))
 
 
 def _time_role(
@@ -1230,12 +1378,17 @@ def _time_role(
     """Is this column a time axis?  With the factor to seconds, None for a sample counter."""
     if alone:
         return False, 1.0
+    known = column[np.isfinite(column)]
     if unit[0] == "#" or (_INDEX_COLUMN.match(name) and unit[0] != "s" and first):
-        return first and _increases(column[np.isfinite(column)]), None
-    if unit[0] == "s" or (unit[0] == "" and _TIME_COLUMN.match(name)):
-        return name.lower() != "x" or _increases(column[np.isfinite(column)]), unit[1]
+        return first and _increases(known), None
+    named = bool(_TIME_COLUMN.match(name))
+    if unit[0] == "s" or (unit[0] == "" and named):
+        if first and named and name.lower() != "x":
+            return True, unit[1]  # if it does not increase, the file is damaged
+        # Periods and pulse widths are in seconds, too.
+        return _increases(known) and (first or named or bool((np.diff(known) > 0).all())), unit[1]
     # Without a title only a first column of evenly rising numbers can be the time.
-    return first and not name and _looks_like_time(column[np.isfinite(column)]), 1.0
+    return first and not name and _looks_like_time(known), 1.0
 
 
 def _axis_from_column(

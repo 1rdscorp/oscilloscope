@@ -21,7 +21,9 @@ import scipy.signal
 import scipy.special
 
 from ..core.types import SpectrumSettings, Trace
+from .interpolation import is_constant
 from .mask import points_in_polygon
+from .measurements import fast_edges, is_fast
 from .spectrum import Spectrum, compute_spectrum, fill_gaps
 
 _LEVEL_BINS = 256
@@ -47,9 +49,10 @@ def two_levels(y: np.ndarray) -> tuple[float, float]:
     if y.size == 0:
         return math.nan, math.nan
     low, high = float(y.min()), float(y.max())
-    if not high > low:
-        return low, high
-    counts, edges = np.histogram(y, bins=_LEVEL_BINS, range=(low, high))
+    if is_constant(y, low, high):
+        return low, low
+    # In double precision, because the bins can be narrower than a step of float32.
+    counts, edges = np.histogram(y.astype(np.float64, copy=False), bins=_LEVEL_BINS, range=(low, high))
     half, reach = _LEVEL_BINS // 2, 7
 
     def flat_state(hits: np.ndarray) -> tuple[int, int] | None:
@@ -77,6 +80,7 @@ def find_edges(
     threshold; if noise makes it cross several times, the middle of the first and last
     crossing.  By default the threshold is halfway between the two states of the signal
     and the hysteresis 30 % of their distance.  Rising and falling edges alternate.
+    A signal so close to half the sample rate that cycles would be missing has no edges.
     """
     y = np.asarray(y).ravel()
     none = np.empty(0), np.empty(0, dtype=bool)
@@ -114,6 +118,8 @@ def find_edges(
     cross = np.flatnonzero(high_side[1:] != high_side[:-1])
     before = y[cross].astype(np.float64)
     position = cross + (threshold - before) / (y[cross + 1].astype(np.float64) - before)
+    if len(detected) < len(cross) and is_fast(cross, len(y)):
+        return fast_edges(y, threshold, half)
     first = np.searchsorted(cross, left)
     last = np.searchsorted(cross, detected - 1, side="right") - 1
     return 0.5 * (position[first] + position[last]), rising
@@ -379,7 +385,9 @@ def dual_dirac(values: np.ndarray, ber: float = 1e-12) -> DualDirac:
 # Eye diagram
 # --------------------------------------------------------------------------------------
 
-_MAX_EYE_POINTS = 1 << 22
+_MAX_EYE_POINTS = 1 << 24
+_EYE_CHUNK = 1 << 18  # points folded at a time
+_GOLDEN = 0.6180339887498949
 
 
 @dataclass
@@ -474,19 +482,30 @@ def eye_diagram(
 def _fold(
     y: np.ndarray, offset: float, samples_per_ui: float, width: int, height: int, low: float, high: float
 ) -> np.ndarray:
-    """Density over two unit intervals, samples connected by straight lines."""
+    """Density over two unit intervals, samples connected by straight lines.
+
+    Every sample counts.  Long records get fewer points per line; they start elsewhere in every
+    chunk, so that they fill all columns even if the sampling is locked to the bit clock.
+    """
     columns = width // 2
     # At least two points per column, also when the sampling is locked to the bit clock.
-    factor = max(1, math.ceil(2 * columns / samples_per_ui))
-    count = min(len(y), _MAX_EYE_POINTS // factor)
-    at = np.arange((count - 1) * factor + 1) / factor
-    fine = np.interp(at, np.arange(count), y[:count]) if factor > 1 else y[:count]
-    phase = (at - offset) / samples_per_ui
-    column = ((phase - np.floor(phase)) * columns).astype(np.int64)
-    np.minimum(column, columns - 1, out=column)
-    row = ((high - fine) * (height / (high - low))).astype(np.int64)
-    np.clip(row, 0, height - 1, out=row)
-    one = np.bincount(row * columns + column, minlength=height * columns).reshape(height, columns)
+    wanted = max(1, math.ceil(2 * columns / samples_per_ui))
+    # Four per sample still come close to every peak.
+    factor = min(wanted, max(4, _MAX_EYE_POINTS // len(y)))
+    hits = np.zeros(height * columns, dtype=np.int64)
+    step = max(1, _EYE_CHUNK // factor)
+    for chunk, start in enumerate(range(0, len(y) - 1, step)):
+        part = y[start : start + step + 1]  # with the first sample of the next one
+        shift = (chunk * _GOLDEN) % 1.0 if factor < wanted else 0.0
+        at = (np.arange(factor * (len(part) - 1)) + shift) / factor
+        fine = np.interp(at, np.arange(len(part)), part) if factor > 1 else part[:-1]
+        phase = (at + (start - offset)) / samples_per_ui
+        column = ((phase - np.floor(phase)) * columns).astype(np.int64)
+        np.minimum(column, columns - 1, out=column)
+        row = ((high - fine) * (height / (high - low))).astype(np.int64)
+        np.clip(row, 0, height - 1, out=row)
+        hits += np.bincount(row * columns + column, minlength=len(hits))
+    one = hits.reshape(height, columns)
     return np.tile(np.roll(one, columns // 2, axis=1), 2).astype(np.float32)
 
 

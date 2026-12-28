@@ -45,8 +45,9 @@ from .. import APP_NAME, __version__
 from ..acquisition.planner import AcquisitionPlan
 from ..acquisition.processing import ChannelScale, apply_channel, to_volts
 from ..core.types import CHANNELS, Coupling, FilterKind, Frame, ScopeSettings, Trace, to_dict
+from ..core.units import format_si
 from ..device.base import RANGES, Calibration, DeviceInfo
-from .paths import FileError, read_error, write_error
+from .paths import FileError, largest_file, read_error, write_cause, write_error
 from .session import dump_json, local_time, settings_from_json
 
 log = logging.getLogger(__name__)
@@ -138,6 +139,12 @@ class RecordingWriter:
         self._written = 0  # samples of this part that are in the file
         self._marks: list[tuple[int, float, int, int]] = []
         self._unsynced = False
+        # What a reader will find in the file, whatever happens to the rest.
+        self.stored_samples = 0  # per channel, of all parts
+        self.stored_runs = 0  # stretches without a gap
+        self.stored_end = 0.0  # recording time after the last sample
+        self._sample_rate = 0.0
+        self._run = (0, 0.0)  # index and time of the first sample of the last stored run
 
     @property
     def pending_bytes(self) -> int:
@@ -151,6 +158,7 @@ class RecordingWriter:
         rows = self.chunk_bytes // self._channels // BUCKET * BUCKET
         self._buffer = np.empty((rows, self._channels), np.uint8)
         self._written = 0
+        self._sample_rate = float(info["sample_rate"])
         self._append(_JSON, [dump_json(info).encode()])
 
     def mark(self, start_time: float, lost: int, flags: int) -> None:
@@ -179,6 +187,11 @@ class RecordingWriter:
         overview = _extremes(samples)
         self._append(_SAMPLES, [marks.tobytes(), samples.data, overview.tobytes()], len(marks), count)
         self._written = end
+        if len(marks):
+            self._run = int(marks["index"][-1]), float(marks["time"][-1])
+        self.stored_samples += count
+        self.stored_runs += len(marks)
+        self.stored_end = self._run[1] + (end - self._run[0]) / self._sample_rate
         self._buffer[: self._fill - count] = self._buffer[count : self._fill].copy()
         self._fill -= count
 
@@ -222,8 +235,12 @@ class RecordingWriter:
         finally:
             self._file.close()
 
-    def abandon(self) -> None:
-        """Close after a write error: cut off the torn chunk and try to add the table."""
+    def abandon(self) -> bool:
+        """Close after a write error: cut off the torn chunk and try to add the table.
+
+        Returns whether the file is complete up to that point.  Otherwise the reader has to search
+        for the chunks, and those that the system still held back may be missing.
+        """
         with contextlib.suppress(OSError):
             self._file.close()
         try:
@@ -231,8 +248,10 @@ class RecordingWriter:
             self._file.truncate(self.position)
             self._file.seek(self.position)
             self._finish()
+            return True
         except OSError as error:
             log.warning("%s was closed without its table: %s", self.path.name, error)
+            return False
         finally:
             with contextlib.suppress(OSError):
                 self._file.close()
@@ -257,11 +276,11 @@ class RecordingWriter:
 class RecorderStatus:
     state: str  # recording | finished | error
     reason: str  # why it ended, for the user; empty while recording
-    samples: int  # per channel, accepted so far
+    samples: int  # per channel, accepted so far; after an error those that are in the file
     seconds: float  # recorded time including gaps
     bytes_written: int
     dropped_blocks: int  # blocks that did not fit into the queue because the disk was too slow
-    dropped_samples: int
+    dropped_samples: int  # of these blocks, and those that were lost by a write error
     gaps: int  # interruptions of any kind
     queue_fill: float  # 0..1
     free_bytes: int  # on the drive
@@ -284,9 +303,9 @@ class StreamRecorder:
         ...
         remove(); status = recorder.close()
 
-    Recording ends by :meth:`close`, at ``max_seconds`` or ``max_bytes`` (0 = no limit), when
-    less than ``min_free_bytes`` are left on the drive, or on a write error.  ``on_finished``
-    is then called with the final status on the writer thread.
+    Recording ends by :meth:`close`, at ``max_seconds`` or ``max_bytes`` (0 = no limit), at the
+    largest file size that the drive allows, when less than ``min_free_bytes`` are left on it, or
+    on a write error.  ``on_finished`` is then called with the final status on the writer thread.
     """
 
     def __init__(
@@ -311,6 +330,11 @@ class StreamRecorder:
         self.path = path if path.suffix else path.with_suffix(SUFFIX)
         self.calibration = calibration or Calibration()
         self.max_seconds, self.max_bytes = max_seconds, max_bytes
+        self._size_reason = "The size limit was reached."
+        limit = largest_file(self.path.parent)
+        if limit and not 0 < max_bytes <= limit:
+            self.max_bytes = limit
+            self._size_reason = f"The drive allows no files above {limit / 1e9:.1f} GB (FAT32)."
         self.min_free_bytes, self.queue_bytes = min_free_bytes, queue_bytes
         self.flush_seconds, self.sync_seconds = flush_seconds, sync_seconds
         self.on_finished = on_finished
@@ -341,6 +365,7 @@ class StreamRecorder:
         self._cond = threading.Condition()
         self._queue: deque[_Block] = deque()
         self._queued = 0
+        self._accepted = 0  # samples that were put into the queue
         self._closing = False
         self._done = False
         self._lost = 0  # samples dropped since the last accepted block
@@ -376,6 +401,7 @@ class StreamRecorder:
         with self._cond:
             self._queue.append(block)
             self._queued += block.samples.nbytes
+            self._accepted += len(block.samples)
             self._cond.notify()
 
     # -- any thread --------------------------------------------------------------------------
@@ -425,13 +451,14 @@ class StreamRecorder:
                 self._closing = True  # what arrives while the file is being closed is not lost data
             self._writer.close()
         except OSError as error:
-            state, reason = "error", str(write_error(self.path, error))
             log.error("recording stopped: %s", error)
-            self._writer.abandon()
+            state, saved = "error", self._salvage()
+            stopped = f"Recording stopped: {write_cause(error)}. {saved}"
+            reason = stopped if saved else str(write_error(self.path, error))
         except Exception as error:
-            state, reason = "error", f"Recording stopped after an internal error: {error}"
             log.exception("recording failed")
-            self._writer.abandon()
+            state, saved = "error", self._salvage() or "Nothing was saved."
+            reason = f"Recording stopped after an internal error: {error}. {saved}"
         with self._cond:
             self._state, self._reason, self._done = state, reason, True
             self._queue.clear()
@@ -441,6 +468,21 @@ class StreamRecorder:
                 self.on_finished(self.status)
             except Exception:
                 log.exception("the callback at the end of a recording failed")
+
+    def _salvage(self) -> str:
+        """Close the file after an error and count what is in it.  Tells the user what was saved."""
+        with self._cond:
+            self._closing = True
+        complete = self._writer.abandon()
+        writer = self._writer
+        with self._cond:
+            self._dropped_samples += self._accepted - writer.stored_samples
+            self._samples, self._end = writer.stored_samples, writer.stored_end
+            self._gaps = max(0, writer.stored_runs - 1)
+        if not self._samples:
+            return ""
+        length = format_si(self._end, "s", 3) if self._end < 1000 else f"{self._end:,.0f} s"
+        return f"The first {length} were saved." if complete else f"At most the first {length} were saved."
 
     def _record(self) -> str:
         """Write blocks until something ends the recording; returns the reason."""
@@ -505,7 +547,7 @@ class StreamRecorder:
             free = self.max_bytes / 1.01 - 4096 - self._writer.position - self._writer.pending_bytes
             room = int(max(free, 0) // samples.shape[1])
             if room < len(samples):
-                samples, reason = samples[:room], "The size limit was reached."
+                samples, reason = samples[:room], self._size_reason
         self._writer.add(samples)
         with self._cond:
             self._samples += len(samples)

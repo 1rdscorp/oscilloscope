@@ -8,6 +8,8 @@ from pathlib import Path
 from PyInstaller.utils.hooks import collect_data_files, collect_submodules
 
 ROOT = Path(SPECPATH).parent
+# collect_submodules() imports the package, and finds nothing if it is not installed.
+sys.path.insert(0, str(ROOT / "src"))
 APP = "ScopeStudio6022"
 WINDOWS = sys.platform == "win32"
 

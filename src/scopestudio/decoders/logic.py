@@ -11,7 +11,7 @@ from __future__ import annotations
 import math
 import operator
 from collections.abc import Iterable, Mapping
-from typing import Any
+from typing import Any, NamedTuple
 
 import numpy as np
 
@@ -107,22 +107,80 @@ def _weighted_median(counts: np.ndarray) -> int:
     return int(np.searchsorted(cumulative, cumulative[-1] / 2))
 
 
-def _whiteness(y: np.ndarray) -> float:
-    """von Neumann ratio: about 1 for white noise, below 0.5 for a signal with at least four
-    samples per bit."""
-    part = y[: 1 << 17].astype(float)
-    part = part[np.isfinite(part)]
-    variance = float(part.var()) if part.size > 1 else 0.0
-    return float(np.mean(np.diff(part) ** 2)) / (2 * variance) if variance > 0 else 0.0
+def _is_white(y: np.ndarray, level: float) -> bool:
+    """Is being above ``level`` as random as in white noise?
+
+    The correlation between samples up to 16 apart is close to 0 for noise.  A signal with two or
+    more samples per bit has a high one at the shortest distance, and a clock with any number of
+    samples per period has one of nearly 1 or -1 at some distance.
+    """
+    above = y > level
+    n = above.size
+    share = np.count_nonzero(above) / n if n else 0.0
+    by_chance = 2 * share * (1 - share)
+    limit = min(max(0.3, 4 / math.sqrt(max(n, 1))), 0.5)
+    for lag in range(1, min(17, n)):
+        changed = np.count_nonzero(above[lag:] != above[:-lag]) / (n - lag)
+        if abs(by_chance - changed) > limit * by_chance:
+            return False
+    return True
 
 
-def auto_threshold(y: np.ndarray, lsb: float = 0.0) -> tuple[float, float]:
+class _Levels(NamedTuple):
+    low: float
+    high: float
+    sigma: float  # spread around the levels, all three in bins
+
+
+def _in_rows(mask: np.ndarray) -> bool:
+    """Do the marked samples come in rows, as at a level, and not one at a time, as on edges and
+    spikes?"""
+    return np.count_nonzero(mask[1:] & mask[:-1]) >= 0.5 * np.count_nonzero(mask)
+
+
+def _released(
+    y: np.ndarray, lo: float, step: float, counts: np.ndarray, limits: tuple[int, int], released_high: bool
+) -> _Levels | None:
+    """The two levels to tell apart if the line rests between its two driven levels, else None.
+
+    An RS-485 pair without bias resistors does so between frames, and so does a data output that is
+    switched off between transfers.  The resting level belongs to the high level if
+    ``released_high``, else to the low one.  Only the bins within ``limits`` are looked at.
+    """
+    first, last = limits
+    margin = int(0.3 * (last - first))
+    a, b = first + margin, last - margin + 1  # the central part is a <= bin < b
+    n_low, n_mid, n_high = (int(counts[i:j].sum()) for i, j in ((first, a), (a, b), (b, last + 1)))
+    if margin < 8 or min(n_low, n_mid, n_high) < 16 or n_mid < 0.01 * (n_low + n_mid + n_high):
+        return None
+    low, high = first + _weighted_median(counts[first:a]), b + _weighted_median(counts[b : last + 1])
+    centre = a + _weighted_median(counts[a:b])
+    if not 0.25 < (centre - low) / (high - low) < 0.75:
+        return None  # ringing around one of the levels
+    reach = max(3, int(0.07 * (last - first)))
+    i, j = max(centre - reach, a), min(centre + reach + 1, b)
+    core = counts[i:j]
+    if core.sum() < 0.8 * n_mid:
+        return None  # slopes, which are found at every level
+    lower, upper = lo + (i - 0.5) * step, lo + (j - 0.5) * step
+    if not (_in_rows((y >= lower) & (y < upper)) and _in_rows(y < lower) and _in_rows(y >= upper)):
+        return None
+    x = np.arange(i, j)
+    mean = float(core @ x) / float(core.sum())
+    sigma = math.sqrt(float(core @ (x - mean) ** 2) / float(core.sum()) + 1 / 12)
+    return _Levels(low, centre, sigma) if released_high else _Levels(centre, high, sigma)
+
+
+def auto_threshold(y: np.ndarray, lsb: float = 0.0, *, released_high: bool = True) -> tuple[float, float]:
     """Threshold and total hysteresis for a two-level signal, both in the unit of ``y``.
 
     The two levels are the medians of the histogram halves, so overshoot, slow edges and a
     duty cycle near 0 or 100 % (one short pulse in a long idle record) do not move them.
     Returns ``(nan, nan)`` if ``y`` holds no two-level signal, i.e. it is constant or just
     noise.  ``lsb`` is the ADC step if known: anything below four steps counts as noise.
+
+    A third level midway between the two is that of a line nobody drives, as on an RS-485 bus
+    without bias resistors.  It counts as high, or as low if ``released_high`` is not set.
     """
     y = np.asarray(y)
     lo, hi = _finite_range(y)
@@ -131,6 +189,8 @@ def auto_threshold(y: np.ndarray, lsb: float = 0.0) -> tuple[float, float]:
     if hi - lo < 1e-6 * max(abs(lo), abs(hi)):
         return math.nan, math.nan  # rounding noise on a constant
     counts = _histogram(y, lo, hi)
+    step = (hi - lo) / (_BINS - 1)
+    levels = _released(y, lo, step, counts, (0, _BINS - 1), released_high)
     split = _Split(counts, 0, _BINS - 1)
     # A few extreme spikes can push both real levels into one half.  Then that half is itself
     # clearly bimodal, and the outer class is tiny.
@@ -150,18 +210,36 @@ def auto_threshold(y: np.ndarray, lsb: float = 0.0) -> tuple[float, float]:
         ):
             break
         split = inner
+        levels = levels or _released(y, lo, step, counts, (inner.lower[0], inner.upper[1]), released_high)
     if not split.valid:
         return math.nan, math.nan
     # Gaussian noise split in the middle has a contrast of 2.66, a sine wave 4.1.
-    if split.contrast < 3.1 or (split.contrast < 4.5 and _whiteness(y) > 0.7):
+    doubtful = levels is None and split.contrast < 4.5
+    if doubtful and split.contrast < 3.1:
         return math.nan, math.nan
-    step = (hi - lo) / (_BINS - 1)
-    low, high = lo + split.low * step, lo + split.high * step
-    amplitude = high - low
+    if levels is None:
+        levels = _Levels(split.low, split.high, split.sigma)
+    amplitude = (levels.high - levels.low) * step
     if amplitude <= max(3.5 * lsb, 0.0):
         return math.nan, math.nan
-    hysteresis = min(max(0.25 * amplitude, 4.0 * split.sigma * step), 0.5 * amplitude)
-    return 0.5 * (low + high), hysteresis
+    threshold = lo + 0.5 * (levels.low + levels.high) * step
+    # Without the ADC step the noise of an idle input, which is only a few codes, looks like clean levels.
+    if (doubtful or not lsb > 0) and _is_white(y, threshold):
+        return math.nan, math.nan
+    hysteresis = min(max(0.25 * amplitude, 4.0 * levels.sigma * step), 0.5 * amplitude)
+    return threshold, hysteresis
+
+
+def levels_missing(y: np.ndarray, lsb: float = 0.0) -> bool:
+    """Does ``y`` carry a signal, clearly more than noise, in which no two logic levels can be found?"""
+    y = np.asarray(y)
+    stride = y.size // _CHUNK
+    if stride > 1 and math.isfinite(auto_threshold(y[::stride], lsb)[0]):
+        return False  # the usual case, seen at a glance
+    lo, hi = _finite_range(y)
+    if not hi - lo > max(8 * lsb, 1e-6 * max(abs(lo), abs(hi))) or not math.isfinite(hi - lo):
+        return False
+    return math.isnan(auto_threshold(y, lsb)[0]) and not _is_white(y, 0.5 * (lo + hi))
 
 
 def _hysteresis_for(y: np.ndarray, threshold: float, lsb: float) -> float:
@@ -221,11 +299,18 @@ def _schmitt(y: np.ndarray, threshold: float, hysteresis: float) -> tuple[bool, 
     return initial, np.maximum.accumulate(j - 1 + fraction)
 
 
-def to_logic(trace: Trace, threshold: float | None = None, hysteresis: float | None = None) -> LogicSignal:
+def to_logic(
+    trace: Trace,
+    threshold: float | None = None,
+    hysteresis: float | None = None,
+    *,
+    released_high: bool = True,
+) -> LogicSignal:
     """Digitise ``trace``.  ``threshold`` and ``hysteresis`` (total width) are in trace units.
 
-    ``None`` means automatic.  A record without a two-level signal gives a
-    :class:`LogicSignal` without edges whose level tells whether the line idles above 0.8.
+    ``None`` means automatic, with ``released_high`` as in :func:`auto_threshold`.  A record
+    without a two-level signal gives a :class:`LogicSignal` without edges whose level tells
+    whether the line idles above 0.8.
     """
     y = np.asarray(trace.y)
     n = len(y)
@@ -235,7 +320,7 @@ def to_logic(trace: Trace, threshold: float | None = None, hysteresis: float | N
     if not np.issubdtype(y.dtype, np.floating):
         y = y.astype(np.float32)
     if threshold is None or not math.isfinite(threshold):
-        threshold, automatic = auto_threshold(y, trace.lsb)
+        threshold, automatic = auto_threshold(y, trace.lsb, released_high=released_high)
         if not math.isfinite(threshold):
             part = y[:_CHUNK]
             part = part[np.isfinite(part)]
@@ -314,11 +399,15 @@ def word_starts(first: np.ndarray, count: np.ndarray, size: int) -> np.ndarray:
 # --------------------------------------------------------------------------------------
 
 
-def _clusters(widths: np.ndarray) -> Iterable[float]:
-    """Medians of the shortest width clusters that are more than stray glitches."""
+def _clusters(widths: np.ndarray, dt: float) -> Iterable[float]:
+    """Means of the shortest width clusters that are more than stray glitches.
+
+    Steep edges are known to one sample ``dt`` only, so pulses of one length differ by that much.
+    """
     ordered = np.sort(widths)
     index = np.arange(ordered.size)
-    stop = np.searchsorted(ordered, 1.35 * ordered, side="right")
+    widest = np.maximum(1.35 * ordered, np.minimum(ordered + 1.1 * dt, 1.6 * ordered))
+    stop = np.searchsorted(ordered, widest, side="right")
     supported = np.flatnonzero(stop - index >= max(1, math.ceil(0.02 * ordered.size)))
     i = 0
     for _ in range(8):
@@ -327,15 +416,17 @@ def _clusters(widths: np.ndarray) -> Iterable[float]:
             return
         first = supported[k]
         i = int(stop[first])
-        yield float(np.median(ordered[first:i]))
+        yield float(np.mean(ordered[first:i]))
 
 
-def _fit(widths: np.ndarray, unit: float) -> tuple[float, float]:
-    """Refine ``unit`` so that widths are integer multiples of it; returns (unit, share that fits)."""
+def _fit(widths: np.ndarray, unit: float, dt: float) -> tuple[float, float]:
+    """Refine ``unit`` so that widths are integer multiples of it, give or take one sample ``dt``;
+    returns (unit, share that fits)."""
     share = 0.0
     for limit in (3.5, 9.5, 9.5):
         n = np.rint(widths / unit)
-        fits = (n >= 1) & (n < limit) & (np.abs(widths / unit - n) < 0.25)
+        tolerance = min(max(0.25, 1.05 * dt / unit), 0.45)
+        fits = (n >= 1) & (n < limit) & (np.abs(widths / unit - n) < tolerance)
         if not fits.any():
             return unit, 0.0
         relevant = (widths > 0.5 * unit) & (widths < limit * unit)
@@ -363,14 +454,14 @@ def unit_interval(signal: LogicSignal) -> float:
     skew = 0.0
     is_high = (np.arange(widths.size) % 2 == 0) != signal.initial
     high, low = widths[usable & is_high], widths[usable & ~is_high]
-    shortest = [next(iter(_clusters(w)), math.nan) if w.size else math.nan for w in (high, low)]
+    shortest = [next(iter(_clusters(w, signal.dt)), math.nan) if w.size else math.nan for w in (high, low)]
     if all(map(math.isfinite, shortest)) and max(shortest) < 2.4 * min(shortest):
         skew = (shortest[0] - shortest[1]) / 2
     for correction in (0.0, skew) if skew else (0.0,):
         corrected = widths - np.where(is_high, correction, -correction)
         sample = corrected[usable & (corrected > 0)]
-        for candidate in _clusters(sample):
-            unit, share = _fit(sample, candidate)
+        for candidate in _clusters(sample, signal.dt):
+            unit, share = _fit(sample, candidate, signal.dt)
             if share > best_share + 0.02:
                 best, best_share = unit, share
             if share >= 0.85:

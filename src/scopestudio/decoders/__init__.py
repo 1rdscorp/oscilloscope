@@ -5,12 +5,19 @@ from __future__ import annotations
 
 import importlib
 import logging
+import math
 from collections.abc import Iterable, Mapping
 from typing import Any
 
 from scopestudio.core.types import DecoderSettings, Trace
 from scopestudio.decoders.base import REGISTRY, Annotation, Decoder, Line, LogicSignal, Option, register
-from scopestudio.decoders.logic import auto_threshold, clean_options, estimate_baud, to_logic
+from scopestudio.decoders.logic import (
+    auto_threshold,
+    clean_options,
+    estimate_baud,
+    levels_missing,
+    to_logic,
+)
 
 __all__ = [
     "MODULES",
@@ -83,11 +90,35 @@ def _sources(settings: DecoderSettings, available: Iterable[str]) -> dict[str, s
     return used or assign_sources(settings.protocol, available)
 
 
-def check_decoder(settings: DecoderSettings, available: Iterable[str]) -> str:
-    """Why ``settings`` cannot run with the ``available`` trace names, "" if they can.
+def check_decoder(settings: DecoderSettings, available: Iterable[str] | Mapping[str, Trace]) -> str:
+    """Why ``settings`` cannot run with the ``available`` traces, "" if they can.
 
-    The message is meant for the user.
+    Names are enough to check the wiring.  With the traces themselves the logic levels are checked
+    as well.  The message is meant for the user.
     """
+    problem = _wiring_problem(settings, available)
+    if problem or not isinstance(available, Mapping):
+        return problem
+    cls = REGISTRY[settings.protocol]
+    sources = _sources(settings, available)
+    wired = {line: sources[line.key] for line in cls.lines if sources.get(line.key)}
+    without = [line for line, channel in wired.items() if _no_levels(settings, channel, available[channel])]
+    optional = [line for line in wired if line.optional]
+    # A line that the decoder can do without does not stop the others.
+    if any(not line.optional for line in without) or (optional and all(line in without for line in optional)):
+        channels = " and ".join(dict.fromkeys(wired[line] for line in without))
+        return f"{cls.name}: no two logic levels found on {channels}, set the threshold by hand"
+    return ""
+
+
+def _no_levels(settings: DecoderSettings, channel: str, trace: Any) -> bool:
+    threshold = settings.thresholds.get(channel)
+    if not isinstance(trace, Trace) or (threshold is not None and math.isfinite(threshold)):
+        return False
+    return levels_missing(trace.y, trace.lsb)
+
+
+def _wiring_problem(settings: DecoderSettings, available: Iterable[str]) -> str:
     cls = REGISTRY.get(settings.protocol)
     if cls is None:
         return f"Unknown protocol {settings.protocol!r}"
@@ -110,8 +141,11 @@ def run_decoder(settings: DecoderSettings, traces: Mapping[str, Trace]) -> list[
     Returns an empty list if the decoder is disabled or cannot run; :func:`check_decoder`
     tells the reason.  Empty ``sources`` use :func:`assign_sources`.
     """
-    if not settings.enabled or check_decoder(settings, traces):
+    if not settings.enabled or _wiring_problem(settings, traces):
         return []
+    decoder = create_decoder(settings.protocol, settings.options)
+    # On an inverted line the level between the frames is the low one.
+    released_high = not decoder.opt.get("inverted", False)
     logic: dict[str, LogicSignal] = {}
     signals: dict[str, LogicSignal] = {}
     known = {line.key for line in REGISTRY[settings.protocol].lines}
@@ -119,9 +153,11 @@ def run_decoder(settings: DecoderSettings, traces: Mapping[str, Trace]) -> list[
         if key not in known:
             continue
         if channel not in logic:
-            logic[channel] = to_logic(traces[channel], settings.thresholds.get(channel))
+            logic[channel] = to_logic(
+                traces[channel], settings.thresholds.get(channel), released_high=released_high
+            )
         signals[key] = logic[channel]
-    return create_decoder(settings.protocol, settings.options).decode(signals)
+    return decoder.decode(signals)
 
 
 def annotation_rows(annotations: Iterable[Annotation]) -> list[str]:

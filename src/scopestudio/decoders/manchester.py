@@ -84,8 +84,12 @@ def _estimate_half_bit(widths: np.ndarray) -> float:
     # Several neighbouring candidates see the same intervals: take the middle one.
     best = np.flatnonzero(score >= score.max() - 1e-9)
     h = float(candidates[best[len(best) // 2]])
-    fits = np.concatenate((w[(w > 0.7 * h) & (w < 1.4 * h)], w[(w > 1.6 * h) & (w < 2.4 * h)] / 2))
-    return float(np.median(fits)) if len(fits) else h
+    # The widths are whole samples if the edges are steep.  Only their mean is exact.
+    for _ in range(2):
+        one, two = w[(w > 0.6 * h) & (w < 1.5 * h)], w[(w >= 1.5 * h) & (w < 2.5 * h)]
+        if len(one) + len(two):
+            h = float((one.sum() + two.sum()) / (len(one) + 2 * len(two)))
+    return h
 
 
 def _show_bits(mode: Any, count: int) -> bool:

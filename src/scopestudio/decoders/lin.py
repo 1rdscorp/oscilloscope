@@ -7,6 +7,7 @@ import math
 
 import numpy as np
 
+from scopestudio.core.units import format_si
 from scopestudio.decoders.base import Annotation, Decoder, Line, LogicSignal, Option, register
 from scopestudio.decoders.logic import (
     BITS_OPTION,
@@ -26,6 +27,12 @@ from scopestudio.decoders.uart import Chars, bit_annotations, decode_chars, erro
 _BREAK_BITS = 10.5
 #: Interference that a transceiver would filter; a bit lasts at least 50 us at the legal rates.
 _SPIKE = 1e-6
+#: Length of the dominant pulse with which any node wakes a sleeping bus, and the idle time that
+#: tells a sleeping bus from a pause in the schedule.
+_WAKE_UP = 250e-6, 5e-3
+_ASLEEP = 0.1
+#: A break without a falling edge for this time is not followed by a sync field.
+_NO_SYNC_BITS = 14
 _FRAME_NAMES = {0x3C: "master request", 0x3D: "slave response", 0x3E: "reserved", 0x3F: "reserved"}
 
 
@@ -62,6 +69,20 @@ def _headers(falls: np.ndarray, rises: np.ndarray) -> tuple[np.ndarray, np.ndarr
     delimiter = falls[1 : count + 1] - rises[:count] >= 0.5 * bit
     found = np.flatnonzero(regular & long_enough & delimiter)
     return found, bit[found]
+
+
+def _wake_ups(falls: np.ndarray, rises: np.ndarray, signal: LogicSignal, bit: float) -> np.ndarray:
+    """Which dominant pulses are wake-up requests: alone on a bus that has been idle for long.
+
+    If the record starts in the idle time its length is unknown.  Then the pulse must at least be
+    longer than any byte.
+    """
+    width = np.minimum(rises, signal.t_stop) - falls
+    idle_from = np.concatenate(([signal.t_start if signal.initial else signal.edges[0]], rises[:-1]))
+    asleep = falls - idle_from >= _ASLEEP
+    asleep[:1] |= signal.initial and bool(width[0] >= _BREAK_BITS * bit)
+    alone = np.append(falls[1:], signal.t_stop) - rises > _NO_SYNC_BITS * bit
+    return asleep & alone & (width >= 0.95 * _WAKE_UP[0]) & (width <= 1.05 * _WAKE_UP[1])
 
 
 @register
@@ -101,6 +122,7 @@ class LinDecoder(Decoder):
         "parity_error": "Identifier parity error",
         "checksum_error": "Checksum error",
         "no_response": "No response",
+        "wakeup": "Wake-up request",
         "frame_error": "Framing error",
     }
 
@@ -111,6 +133,8 @@ class LinDecoder(Decoder):
         opt = clean_options(self.options, self.opt)
         signal = deglitch(signal, _SPIKE)
         falls, rises = pulses(signal, False)
+        if falls.size == 0:
+            return []
         index, bit = _headers(falls, rises)
         if opt["baud"] > 0:
             nominal = 1 / opt["baud"]
@@ -123,16 +147,25 @@ class LinDecoder(Decoder):
         bit_of = dict(zip(index.tolist(), bit.tolist(), strict=True))
         is_break = np.minimum(rises, signal.t_stop) - falls >= _BREAK_BITS * nominal
         is_break[index] = True
-        breaks = np.flatnonzero(is_break).tolist()
+        wake_up = _wake_ups(falls, rises, signal, nominal)
+        # A dominant phase that lasts until the end of the record can be the next break or belong to a
+        # byte.  Nothing is known from its start on.
+        t_stop = float(falls[-1]) if rises[-1] > signal.t_stop else signal.t_stop
+        limits = np.flatnonzero(is_break | wake_up).tolist()
         result: list[Annotation] = []
-        for number, i in enumerate(breaks):
-            until = float(falls[breaks[number + 1]]) if number + 1 < len(breaks) else math.inf
+        for number, i in enumerate(limits):
+            until = float(falls[limits[number + 1]]) if number + 1 < len(limits) else math.inf
             start, stop = float(falls[i]), min(float(rises[i]), signal.t_stop)
+            if wake_up[i]:
+                text = f"Wake-up request ({format_si(stop - start, 's', 3)})"
+                detail = {"duration": stop - start}
+                result.append(Annotation(start, stop, "wakeup", text, "WAKE", detail=detail))
+                continue
             t = bit_of.get(i, nominal)
             text = f"Break ({(stop - start) / t:.1f} bits)"
             result.append(Annotation(start, stop, "break", text, "BRK", None))
-            chars = decode_chars(crop(signal, stop, until), t, align=False)
-            result += self._frame(chars, start, stop, until, signal.t_stop, opt)
+            chars = decode_chars(crop(signal, stop, min(until, t_stop)), t, align=False)
+            result += self._frame(chars, start, stop, until, t_stop, opt)
         return sort_annotations(result)
 
     def _frame(
@@ -150,8 +183,9 @@ class LinDecoder(Decoder):
         if not value or value[0] != 0x55:
             if value:
                 fail(t0[0], t1[0], "sync_error", f"Sync field is 0x{value[0]:02X} instead of 0x55", "SYN")
-            elif min(until, t_stop) - break_stop > 14 * t:
-                fail(break_stop, break_stop + 14 * t, "sync_error", "No sync field after the break", "SYN")
+            elif min(until, t_stop) - break_stop > _NO_SYNC_BITS * t:
+                end = break_stop + _NO_SYNC_BITS * t
+                fail(break_stop, end, "sync_error", "No sync field after the break", "SYN")
             return out
         out.append(Annotation(t0[0], t1[0], "sync", f"Sync: {1 / t:.0f} Bd", "SYN", 0x55))
         if len(value) < 2:

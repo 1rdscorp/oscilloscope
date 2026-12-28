@@ -14,10 +14,11 @@ host is late, which keeps tests independent of the load of the machine.
 
 from __future__ import annotations
 
+import contextlib
 import threading
 import time
 from collections import deque
-from collections.abc import Callable, Collection
+from collections.abc import Callable, Collection, Iterator
 
 import numpy as np
 from scipy.signal import lfilter
@@ -124,6 +125,7 @@ class EmulatedDevice:
         self.running_open_fault: UsbFault | None = None  # only after the firmware upload
         self.claim_fault: UsbFault | None = None  # listed as usable, but cannot be claimed
         self.release_fault: UsbFault | None = UsbFault.IO  # last write of an upload
+        self.failed_boots = 0  # number of uploads whose firmware does not start
         self.corrupt_writes = 0  # number of firmware writes that arrive with a flipped bit
         self.stuck = False  # accepts all requests, but delivers no samples
         self.eeprom_read_broken = False  # reads return zeros without an error, as the firmware does
@@ -167,6 +169,9 @@ class EmulatedDevice:
         self.channels = 2
         self.coupling = 0x11
         self.cal_frequency = 1000.0
+        self._drop_data()
+
+    def _drop_data(self) -> None:
         self.sampling = False
         self._fifo.clear()
         self._in_flight.clear()
@@ -175,9 +180,21 @@ class EmulatedDevice:
     def unplug(self) -> None:
         with self.lock:
             self._attached = False
-            self.generation += 1
-            self.sampling = False
-            self._queued = 0
+            self._leave()
+
+    def drop_out(self, seconds: float = 0.05) -> None:
+        """Leave the bus for a moment, but keep the power: electric interference, reset of a hub.
+
+        The firmware stays in the RAM and runs on, so the scope comes back ready for use.
+        """
+        with self.lock:
+            self._gone_until = self.bus.now() + seconds
+            self._leave()
+
+    def _leave(self) -> None:
+        self.generation += 1
+        self._queued = 0
+        self._drop_data()
 
     def plug_in(self, location: str | None = None) -> None:
         """Connect it again, without firmware because the RAM lost its content."""
@@ -248,9 +265,9 @@ class EmulatedDevice:
 
     # -- control requests --------------------------------------------------------------
 
-    def _check_connection(self, generation: int) -> None:
+    def check_connection(self, generation: int) -> None:
         if generation != self.generation or not self.present:
-            raise usb_error(UsbFault.NO_DEVICE, "reach the scope")
+            raise usb_error(self.bus.dead_handle_fault, "reach the scope")
 
     def _injected_fault(self, request: int) -> None:
         faults = self._request_faults.get(request)
@@ -259,7 +276,7 @@ class EmulatedDevice:
 
     def control_write(self, generation: int, request: int, value: int, data: bytes) -> None:
         with self.lock:
-            self._check_connection(generation)
+            self.check_connection(generation)
             self.requests.append((request, value, bytes(data)))
             self._injected_fault(request)
             stall = usb_error(UsbFault.STALL, f"send request 0x{request:02X}")
@@ -314,7 +331,7 @@ class EmulatedDevice:
 
     def control_read(self, generation: int, request: int, value: int, length: int) -> bytes:
         with self.lock:
-            self._check_connection(generation)
+            self.check_connection(generation)
             self._injected_fault(request)
             if request == Request.MEMORY:
                 return bytes(self._ram[value : value + length])
@@ -331,7 +348,10 @@ class EmulatedDevice:
         if address == CPUCS:
             held, self._cpu_held = self._cpu_held, bool(data[0] & 1)
             if held and not self._cpu_held:
-                self._boot()
+                if self.failed_boots:
+                    self.failed_boots -= 1
+                else:
+                    self._boot()
             return
         if not self._cpu_held:
             return  # the running CPU would crash sooner or later; the image check fails here
@@ -414,13 +434,13 @@ class EmulatedDevice:
 
     def clear_halt(self, generation: int) -> None:
         with self.lock:
-            self._check_connection(generation)
+            self.check_connection(generation)
             self._halted = False
 
     def bulk_read(self, generation: int, size: int) -> tuple[bytes, bool] | float:
         """Complete the oldest queued read: ``(data, short)``, or the seconds to wait."""
         with self.lock:
-            self._check_connection(generation)
+            self.check_connection(generation)
             if self._halted:
                 self.sampling = False
                 raise usb_error(UsbFault.STALL, "read samples")
@@ -520,6 +540,11 @@ class EmulatedBus(UsbBackend):
         """``strict``: sampling does not wait for the host, so a slow host loses data."""
         self.speed = speed
         self.strict = strict
+        #: Like libusb on Windows: a scope that has left and come back cannot be told from one
+        #: that was there all the time, as long as somebody has it open.
+        self.hides_returns = False
+        #: What requests on a handle fail with once the scope has left the bus.
+        self.dead_handle_fault = UsbFault.NO_DEVICE
         self.devices: list[EmulatedDevice] = []
         self._transports: list[EmulatedTransport] = []
         self._origin = time.perf_counter()
@@ -583,34 +608,42 @@ class EmulatedTransport(UsbTransport):
         self._thread: threading.Thread | None = None
         self._closed = False
 
-    def _check_open(self) -> None:
+    @contextlib.contextmanager
+    def _access(self) -> Iterator[None]:
         if self._closed:
             raise usb_error(UsbFault.NO_DEVICE, "use a closed device")
+        try:
+            yield
+        except DeviceError as exc:
+            raise self._noted(exc) from None
 
     def control_write(self, request: int, value: int, data: bytes, timeout_ms: int = 500) -> None:
-        self._check_open()
-        self.device.control_write(self._generation, request, value, data)
+        with self._access():
+            self.device.control_write(self._generation, request, value, data)
 
     def control_read(self, request: int, value: int, length: int, timeout_ms: int = 500) -> bytes:
-        self._check_open()
-        return self.device.control_read(self._generation, request, value, length)
+        with self._access():
+            return self.device.control_read(self._generation, request, value, length)
 
     def clear_halt(self) -> None:
-        self._check_open()
-        self.device.clear_halt(self._generation)
+        with self._access():
+            self.device.clear_halt(self._generation)
 
     def is_present(self) -> bool:
-        return not self._closed and self.device.present and self.device.generation == self._generation
+        if self._closed or self.lost or not self.device.present:
+            return False
+        if self._bus.hides_returns:
+            return self.device.usb_id == self.entry.usb_id
+        return self.device.generation == self._generation
 
     def start_bulk(
         self, size: int, count: int, on_data: DataCallback, on_end: EndCallback, total: int = 0
     ) -> None:
-        self._check_open()
         if size <= 0 or size % PACKET_SIZE or count < 1:
             raise ValueError(f"invalid read queue: {count} x {size} bytes")
-        self.stop_bulk()
-        if not self.is_present():
-            raise usb_error(UsbFault.NO_DEVICE, "queue USB transfers")
+        with self._access():
+            self.stop_bulk()
+            self.device.check_connection(self._generation)
         self._stop = threading.Event()
         queued = min(count, -(-total // size)) if total else count
         self.device.set_queued(self._generation, queued * size)
@@ -638,7 +671,7 @@ class EmulatedTransport(UsbTransport):
                 result = self.device.bulk_read(self._generation, size)
             except DeviceError as exc:
                 if not stop.is_set():
-                    on_end(exc)
+                    on_end(self._noted(exc))
                 return
             if isinstance(result, float):
                 stop.wait(min(result / self._bus.speed, 0.02))

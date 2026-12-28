@@ -73,8 +73,7 @@ class FakeTransfer:
             assert not self.submitted and not self.closed
             if len(self.handle.queue) >= context.max_transfers:
                 raise usb1.USBErrorNoMem
-            if not self.handle.device.scope.present:
-                raise usb1.USBErrorNoDevice
+            self.handle._call(self.handle.scope.check_connection)
             self.submitted, self.cancelled = True, False
             self.handle.queue.append(self)
             self.handle.update_queue()
@@ -110,6 +109,7 @@ class FakeHandle:
         self.claimed = self.closed = False
         self.transfers: list[FakeTransfer] = []
         self.context.handles.append(self)
+        self.reference = FakeDevice(self.context, self.scope)
 
     def _call(self, function, *args):
         assert not self.closed
@@ -152,13 +152,26 @@ class FakeHandle:
     def close(self):
         assert not self.queue, "closing a handle with transfers in flight can block for ever"
         self.closed = True
+        self.reference.close()
 
 
 class FakeDevice:
+    """A reference to a libusb_device.
+
+    libusb on Windows keeps using the object it has for a device node, with the address of old,
+    as long as somebody holds a reference to it.
+    """
+
     def __init__(self, context: FakeContext, scope) -> None:
         self.context, self.scope = context, scope
         self.ids = scope.usb_id
         self.address = 100 * context.bus.devices.index(scope) + scope.generation + 1
+        self.node = scope, self.ids
+        self.closed = False
+        if context.bus.hides_returns:
+            known = [d for d in context.references if d.node == self.node]
+            self.address = known[0].address if known else self.address
+        context.references.append(self)
 
     def getVendorID(self):
         return self.ids[0]
@@ -188,7 +201,9 @@ class FakeDevice:
         return FakeHandle(self)
 
     def close(self):
-        pass
+        if not self.closed:
+            self.closed = True
+            self.context.references.remove(self)
 
 
 class FakeContext:
@@ -196,6 +211,7 @@ class FakeContext:
         self.bus, self.max_transfers = bus, max_transfers
         self.condition = threading.Condition(threading.RLock())
         self.handles: list[FakeHandle] = []
+        self.references: list[FakeDevice] = []
         self.interrupted = self.opened = False
 
     def open(self):
@@ -235,9 +251,9 @@ class FakeContext:
             try:
                 result = handle.scope.bulk_read(handle.generation, len(transfer.buffer))
             except DeviceError as exc:
-                stalled = isinstance(exc, UsbIoError)
-                transfer.status = usb1.TRANSFER_STALL if stalled else usb1.TRANSFER_NO_DEVICE
-                transfer.length = 0
+                statuses = {UsbFault.STALL: usb1.TRANSFER_STALL, UsbFault.IO: usb1.TRANSFER_ERROR}
+                fault = exc.fault if isinstance(exc, UsbIoError) else UsbFault.NO_DEVICE
+                transfer.status, transfer.length = statuses.get(fault, usb1.TRANSFER_NO_DEVICE), 0
             else:
                 if isinstance(result, float):
                     return False

@@ -3,7 +3,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import numpy as np
 
@@ -24,6 +24,8 @@ from scopestudio.decoders.logic import (
 
 #: The I2C specification requires receivers to ignore spikes up to this width.
 _SPIKE = 50e-9
+#: Shortest legal time from START to the first falling clock edge, that of the high-speed mode.
+_SHORTEST_HOLD = 160e-9
 #: Two edges closer than this many samples count as simultaneous, so that data changing right
 #: at the falling clock edge is not mistaken for a START or STOP.
 _GUARD = 0.75
@@ -57,10 +59,36 @@ class _Bus:
     stretches: list[tuple[float, float]]
 
 
+def _without_spikes(sda: LogicSignal, scl: LogicSignal) -> LogicSignal:
+    """``sda`` without pulses of a single sample, which would look like START and STOP conditions.
+
+    The low pulse of a START may be as short if the first address bit is 1.  It falls while SCL is
+    high and ends after SCL has gone low; both are often seen in the same sample.
+    """
+    sda = deglitch(sda, _SPIKE)
+    edges = sda.edges
+    shortest = 1.5 * sda.dt
+    if shortest <= _SPIKE or edges.size < 2:
+        return sda
+    short = np.concatenate(([False], np.diff(edges) < shortest, [False]))  # short[i]: edge i-1 to edge i
+    first = np.flatnonzero(short[1:-1] & ~short[:-2] & ~short[2:])  # single pulses, not bursts
+    begin, end = edges[first], edges[first + 1]
+    start = (
+        (end - begin + sda.dt >= _SHORTEST_HOLD)
+        & ~np.asarray(sda.level_at(begin), dtype=bool)
+        & np.asarray(scl.level_at(begin), dtype=bool)
+        & ~np.asarray(scl.level_at(end + 1.01 * max(sda.dt, scl.dt)), dtype=bool)
+    )
+    kept = np.zeros(edges.size, dtype=bool)
+    kept[first[start]] = kept[first[start] + 1] = True
+    rest = deglitch(replace(sda, edges=edges[~kept]), shortest)
+    return replace(sda, edges=np.sort(np.concatenate((rest.edges, edges[kept]))))
+
+
 def _extract(scl: LogicSignal, sda: LogicSignal) -> _Bus:
     dt = max(scl.dt, sda.dt)
     scl = deglitch(scl, _SPIKE)
-    sda = deglitch(sda, max(_SPIKE, 1.5 * sda.dt))
+    sda = _without_spikes(sda, scl)
     t_stop = min(scl.t_stop, sda.t_stop)
     high_start, high_end = pulses(scl, True)
     if scl.initial:

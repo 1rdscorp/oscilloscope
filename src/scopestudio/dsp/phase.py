@@ -407,40 +407,55 @@ def lissajous(x: np.ndarray, y: np.ndarray) -> LissajousResult:
     """Phase between two sines of equal frequency from their XY figure alone.
 
     Reading the zero crossings of the ellipse, as one does on a tube screen, gives neither the
-    sign nor a usable value near 0 and 180 degrees.  This uses the correlation of ``y`` with
-    ``x`` (cosine) and with the change of ``x`` across about a quarter cycle (sine).  At least
-    one whole cycle should be visible.
+    sign nor a usable value near 0 and 180 degrees.  This fits ``y`` to ``x`` (cosine) and to the
+    change of ``x`` across about a quarter cycle (sine).  About one cycle should be visible.
     """
     x, _ = fill_nonfinite(as_float(x))
     y, _ = fill_nonfinite(as_float(y))
     n = min(x.size, y.size)
     if n < 8:
         return LissajousResult()
-    step = math.ceil(n / _MAX_SAMPLES)  # blocks of neighbours, not every k-th sample: no aliasing
-    count = n // step
-    x, y = (v[: count * step].reshape(count, step).mean(axis=1, dtype=np.float64) for v in (x, y))
+    count, step = n, math.ceil(n / _MAX_SAMPLES)
+    if step > 1:
+        # As in _prepare: blocks for slow signals, which keep 8 points per cycle, else the middle.
+        start = (n - _MAX_SAMPLES) // 2
+        middle = slice(start, start + _MAX_SAMPLES)
+        if estimate_frequency(x[middle], 1.0) * step > 1.0 / 8.0:
+            count = _MAX_SAMPLES
+            x, y = x[middle], y[middle]
+        else:
+            count = n // step
+            x, y = (v[: count * step].reshape(count, step).mean(axis=1, dtype=np.float64) for v in (x, y))
+    x, y = x[:count].astype(np.float64), y[:count].astype(np.float64)
     x, y = x - x.mean(), y - y.mean()
     size_x, size_y = float(x.std()), float(y.std())
     if not (size_x > 0 and size_y > 0):
         return LissajousResult()
     lag = 1
-    while 4 * lag < count // 2:
+    # Above a quarter of the sample rate a span of two samples exceeds half a cycle already.
+    fast = float(np.mean((x[1:] - x[:-1]) ** 2)) > 2.0 * size_x**2
+    while not fast and 4 * lag < count // 2:
         spread = float(np.mean((x[2 * lag :] - x[: -2 * lag]) ** 2))
         if spread >= 2.0 * size_x**2:  # the ends of the span are uncorrelated: a quarter cycle
             break
         lag *= 2
-    change = x[2 * lag :] - x[: -2 * lag]
     inner_x, inner_y = x[lag:-lag], y[lag:-lag]
-    scale = float(change.std()) * float(inner_y.std())
-    if not scale > 0:
+    total = float(inner_y.var())
+    if not (total > 0 and inner_x.std() > 0):
         return LissajousResult()
-    sine = float(np.mean((inner_y - inner_y.mean()) * (change - change.mean()))) / scale
-    cosine = float(np.mean((inner_y - inner_y.mean()) * inner_x)) / (
-        float(inner_x.std()) * float(inner_y.std())
-    )
+    # For x = cos(wt), x(t+lag) + x(t-lag) = 2 cos(w lag) x and x(t+lag) - x(t-lag) = -2 sin(w lag) sin(wt).
+    # Fitting y to x and to that difference is exact for any number of cycles, whole or not.
+    ones = np.ones_like(inner_x)
+    after, before = x[2 * lag :], x[: -2 * lag]
+    (double_cosine, _), *_ = np.linalg.lstsq(np.column_stack((inner_x, ones)), after + before)
+    half_span = math.acos(max(-1.0, min(1.0, float(double_cosine) / 2)))
+    (along, across, _), *_ = np.linalg.lstsq(np.column_stack((inner_x, after - before, ones)), inner_y)
+    residue = inner_y - along * inner_x - across * (after - before)
+    explained = max(0.0, 1.0 - float(residue.var()) / total)
+    phase = math.atan2(2.0 * float(across) * math.sin(half_span), float(along))
     return LissajousResult(
-        wrap_degrees(math.degrees(math.atan2(sine, cosine))),
+        wrap_degrees(math.degrees(phase)),
         size_y / size_x,
-        cosine,
-        min(1.0, math.hypot(sine, cosine)),
+        float(np.corrcoef(inner_x, inner_y)[0, 1]),
+        math.sqrt(explained),
     )

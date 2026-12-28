@@ -49,7 +49,8 @@ Invoke-Checked { python -m PyInstaller --noconfirm --clean packaging\scopestudio
 
 $app = Join-Path $root 'dist\ScopeStudio6022'
 Copy-Item packaging\windows\driver (Join-Path $app 'driver') -Recurse -Force
-Copy-Item docs (Join-Path $app 'docs') -Recurse -Force
+Copy-Item docs (Join-Path $app 'docs') -Recurse -Force -Exclude '*.py', '__pycache__'
+Invoke-Checked { python docs\make_html.py --output (Join-Path $app 'docs') }
 Copy-Item LICENSE, README.md, THIRD-PARTY.md $app
 
 $version = & "$app\ScopeStudio6022-cli.exe" --version

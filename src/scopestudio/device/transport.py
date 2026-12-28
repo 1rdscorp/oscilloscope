@@ -144,6 +144,15 @@ class UsbTransport(abc.ABC):
     raw_io: bool = False  # WinUSB passes queued reads to the USB stack without serialising them
     serialised_reads: bool = False  # the endpoint idles between two queued reads (WinUSB default)
     max_transfer: int = 4 * 1024 * 1024  # bytes per bulk transfer
+    #: The connection has ended for good, even if the device is listed (again): after it has left
+    #: the bus for a moment only a new transport reaches it.  Also set by the driver.
+    lost: bool = False
+
+    def _noted(self, error: DeviceError) -> DeviceError:
+        """``error``, after drawing the conclusion from it."""
+        if isinstance(error, DeviceDisconnected):
+            self.lost = True
+        return error
 
     @abc.abstractmethod
     def control_write(self, request: int, value: int, data: bytes, timeout_ms: int = 500) -> None:
@@ -175,7 +184,11 @@ class UsbTransport(abc.ABC):
 
     @abc.abstractmethod
     def is_present(self) -> bool:
-        """Whether the device is still on the bus with the identity it was opened with."""
+        """Whether the device is still on the bus with the identity it was opened with.
+
+        The bus cannot always tell a device that has come back from one that never left, so
+        True does not prove that this transport still works.  False if it is :attr:`lost`.
+        """
 
     @abc.abstractmethod
     def close(self) -> None:
@@ -391,6 +404,7 @@ class LibUsbBackend(UsbBackend):
 
     def open(self, entry: UsbDeviceEntry) -> LibUsbTransport:
         context = self._open_context()
+        self._close_lost()
         with self._lock:
             chosen = None
             for device in self._devices(context):
@@ -409,6 +423,16 @@ class LibUsbBackend(UsbBackend):
             except BaseException:
                 chosen.close()
                 raise
+
+    def _close_lost(self) -> None:
+        """Close what is left of earlier connections.
+
+        libusb on Windows does not look at a returned device again while an old handle exists.
+        """
+        with self._lock:
+            lost = [t for t in self._transports if t.lost]
+        for transport in lost:
+            transport.close()
 
     def _claim(self, device: Any, entry: UsbDeviceEntry) -> LibUsbTransport:
         try:
@@ -494,9 +518,13 @@ class LibUsbTransport(UsbTransport):
             self.max_transfer = min(self.max_transfer, limit)
 
     def is_device(self, device: Any) -> bool:
-        return self._address == (
+        return not self.lost and self._address == (
             device.getBusNumber(), device.getDeviceAddress(), device.getVendorID(), device.getProductID()
         )  # fmt: skip
+
+    def _failure(self, exc: Exception, action: str) -> DeviceError:
+        """The error to raise for ``exc``."""
+        return self._noted(self._backend._translate(exc, action))
 
     def _enable_raw_io(self) -> int:
         """Switch on WinUSB's RAW_IO policy; returns the largest transfer it allows, 0 = off.
@@ -541,7 +569,7 @@ class LibUsbTransport(UsbTransport):
         try:
             sent = self._handle.controlWrite(VENDOR_OUT, request, value, 0, data, timeout_ms)
         except self._usb1.USBError as exc:
-            raise self._backend._translate(exc, action) from exc
+            raise self._failure(exc, action) from exc
         if sent != len(data):
             raise usb_error(UsbFault.IO, action)
 
@@ -550,7 +578,7 @@ class LibUsbTransport(UsbTransport):
         try:
             return bytes(self._handle.controlRead(VENDOR_IN, request, value, 0, length, timeout_ms))
         except self._usb1.USBError as exc:
-            raise self._backend._translate(exc, f"read request 0x{request:02X}") from exc
+            raise self._failure(exc, f"read request 0x{request:02X}") from exc
 
     # -- bulk --------------------------------------------------------------------------
 
@@ -566,9 +594,9 @@ class LibUsbTransport(UsbTransport):
         if reader is None:
             reader = self._reader = _BulkReader(self._usb1, self._handle, size, count)
         try:
-            reader.start(on_data, on_end, total)
+            reader.start(on_data, lambda error: on_end(self._noted(error)), total)
         except self._usb1.USBError as exc:
-            raise self._backend._translate(exc, "queue USB transfers") from exc
+            raise self._failure(exc, "queue USB transfers") from exc
 
     def stop_bulk(self) -> None:
         if self._reader is not None:
@@ -579,15 +607,16 @@ class LibUsbTransport(UsbTransport):
         try:
             self._handle.clearHalt(BULK_ENDPOINT)
         except self._usb1.USBError as exc:
-            raise self._backend._translate(exc, "reset the data endpoint") from exc
+            raise self._failure(exc, "reset the data endpoint") from exc
 
     def is_present(self) -> bool:
-        return not self._closed and self._backend._is_attached(self)
+        return not self._closed and not self.lost and self._backend._is_attached(self)
 
     def close(self) -> None:
-        if self._closed:
-            return
-        self._closed = True
+        with self._backend._lock:
+            if self._closed:
+                return
+            self._closed = True
         if self._reader is None or self._reader.close():
             with contextlib.suppress(self._usb1.USBError):
                 self._handle.releaseInterface(0)

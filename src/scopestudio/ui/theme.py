@@ -116,6 +116,19 @@ def trace_color(settings: ScopeSettings | None, key: str, theme: Theme | None = 
     return color if color.isValid() else QColor(theme.text)
 
 
+def ink_on(color: QColor | str) -> QColor:
+    """Black or white, whichever is easier to read on ``color`` (relative luminance as in WCAG)."""
+
+    def linear(value: float) -> float:
+        return value / 12.92 if value <= 0.04045 else ((value + 0.055) / 1.055) ** 2.4
+
+    color = QColor(color)
+    luminance = (
+        0.2126 * linear(color.redF()) + 0.7152 * linear(color.greenF()) + 0.0722 * linear(color.blueF())
+    )
+    return QColor("#000000" if luminance > 0.179 else "#FFFFFF")
+
+
 def mono_font(point_size: float = 0.0, bold: bool = False) -> QFont:
     """Fixed-pitch font for numbers, so that readouts do not jitter."""
     font = QFont(["Cascadia Mono", "Consolas", "DejaVu Sans Mono", "Liberation Mono"])
@@ -130,7 +143,8 @@ def apply(app: QApplication, name: str) -> Theme:
     global _current
     theme = THEMES.get(name, THEMES["dark"])
     _current = theme
-    app.setStyle("Fusion")
+    if app.style().name().lower() != "fusion":
+        app.setStyle("Fusion")
     if "Segoe UI" in QFontDatabase.families():
         app.setFont(QFont("Segoe UI", 9))
     palette = QPalette()
@@ -155,6 +169,7 @@ def apply(app: QApplication, name: str) -> Theme:
 
 def stylesheet(t: Theme) -> str:
     images = RESOURCES.as_posix()
+    heading = QApplication.font().pointSizeF() * 1.4
     check = "check-dark" if t.accent_text != "#FFFFFF" else "check-light"
     return f"""
     QMainWindow, QDialog {{ background: {t.window}; }}
@@ -193,6 +208,7 @@ def stylesheet(t: Theme) -> str:
     QPushButton:focus, QToolButton:focus {{ border: 1px solid {t.accent}; }}
     QPushButton:disabled, QToolButton:disabled {{ color: {t.dim}; background: {t.panel}; }}
     QPushButton[primary="true"] {{ background: {t.accent}; color: {t.accent_text}; border-color: {t.accent}; font-weight: 600; }}
+    QPushButton[primary="true"]:disabled {{ background: {t.panel}; color: {t.dim}; border-color: {t.border}; }}
     QPushButton[danger="true"] {{ color: {t.error}; border-color: {t.error}; }}
 
     QLineEdit, QPlainTextEdit, QTextEdit, QTextBrowser, QAbstractSpinBox, QComboBox {{
@@ -223,10 +239,13 @@ def stylesheet(t: Theme) -> str:
         background: {t.panel}; alternate-background-color: {t.window}; border: 1px solid {t.border}; gridline-color: {t.border};
         selection-background-color: {t.accent}; selection-color: {t.accent_text};
     }}
+    QListView::item {{ padding: 4px 8px; }}
+    QTableView::item {{ padding: 0 3px; }}
     QHeaderView::section {{ background: {t.raised}; color: {t.dim}; border: none; border-right: 1px solid {t.border};
         border-bottom: 1px solid {t.border}; padding: 4px 6px; }}
 
     QScrollArea {{ background: transparent; border: none; }}
+    QAbstractScrollArea::corner {{ background: transparent; border: none; }}
     QScrollBar:vertical {{ background: transparent; width: 11px; margin: 0; }}
     QScrollBar:horizontal {{ background: transparent; height: 11px; margin: 0; }}
     QScrollBar::handle {{ background: {t.border}; border-radius: 4px; min-height: 26px; min-width: 26px; margin: 2px; }}
@@ -239,7 +258,7 @@ def stylesheet(t: Theme) -> str:
     QProgressBar::chunk {{ background: {t.accent}; border-radius: 4px; }}
 
     QLabel[role="dim"] {{ color: {t.dim}; }}
-    QLabel[role="heading"] {{ font-size: 13pt; font-weight: 600; }}
+    QLabel[role="heading"] {{ font-size: {heading:.1f}pt; font-weight: 600; }}
     QLabel[role="error"] {{ color: {t.error}; }}
     QLabel[role="ok"] {{ color: {t.ok}; }}
     QLabel[role="warn"] {{ color: {t.warn}; }}

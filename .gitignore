@@ -11,3 +11,4 @@ dist/
 .coverage
 *.s6022
 !tests/data/*.s6022
+docs/*.html

@@ -45,7 +45,9 @@ STOPBAND_DB = 60.0
 _TOP = 0.49  # highest usable corner in cycles per sample
 _SLOW = 1e-4  # below this corner the signal is decimated first
 _SLOW_TARGET = 0.002  # ... to about this corner
-_WIDE = 1000.0  # band edges further apart than this are treated as two separate filters
+_WIDE = 1000.0  # band edges further apart than this factor are treated as two separate filters
+_WIDE_STEEP = 30.0  # the same for steep band stops, whose recursion otherwise loses all precision
+_STEEP = 8  # order per pass; an elliptic design has zeros near its poles and does not need it
 _MAX_PAD = 1 << 22
 
 
@@ -92,7 +94,9 @@ def _corners(settings: FilterSettings, dt: float) -> tuple[FilterKind, float, fl
     if low <= 0 and high >= _TOP:
         return (FilterKind.NONE, 0.0, 0.0) if passes else (FilterKind.HIGHPASS, _TOP, 0.0)
     if low <= 0:
-        return (FilterKind.LOWPASS, 0.0, max(high, 1e-15)) if passes else (FilterKind.HIGHPASS, high, 0.0)
+        if passes:
+            return FilterKind.LOWPASS, 0.0, max(high, 1e-15)
+        return (FilterKind.HIGHPASS, high, 0.0) if high > 0 else (FilterKind.NONE, 0.0, 0.0)
     if high >= _TOP:
         return (
             (FilterKind.HIGHPASS, min(low, _TOP), 0.0)
@@ -157,9 +161,10 @@ class _Plan:
     order: int
     design: str
     passes: int
+    each_pass: bool = False  # the corners are the -3 dB points of a single pass, not of both together
 
     def build(self, kind: FilterKind, low: float, high: float) -> _Stage:
-        return _design(kind, low, high, self.order, self.design, self.passes)
+        return _design(kind, low, high, self.order, self.design, 1 if self.each_pass else self.passes)
 
 
 def _plan(settings: FilterSettings, dt: float) -> _Plan:
@@ -167,15 +172,22 @@ def _plan(settings: FilterSettings, dt: float) -> _Plan:
     passes = 2 if settings.zero_phase else 1
     order = max(1, min(MAX_ORDER, int(settings.order)))
     design = settings.design if settings.design in DESIGNS else "butterworth"
+    return _split(kind, low, high, math.ceil(order / passes), design, passes)
+
+
+def _split(
+    kind: FilterKind, low: float, high: float, order: int, design: str, passes: int, each_pass: bool = False
+) -> _Plan:
+    """Plan for corners in cycles per sample; ``order`` is that of a single pass."""
     stages: tuple[tuple[FilterKind, float, float], ...] = ((kind, low, high),)
-    parallel = False
+    stops = kind is FilterKind.BANDSTOP
+    wide = _WIDE_STEEP if stops and order >= _STEEP and design != "elliptic" else _WIDE
     if kind is FilterKind.NONE:
         stages = ()
-    elif kind in (FilterKind.BANDPASS, FilterKind.BANDSTOP) and high > _WIDE * low:
-        parallel = kind is FilterKind.BANDSTOP
-        lowpass, highpass = (low, high) if parallel else (high, low)
+    elif kind in (FilterKind.BANDPASS, FilterKind.BANDSTOP) and high > wide * low:
+        lowpass, highpass = (low, high) if stops else (high, low)
         stages = ((FilterKind.LOWPASS, 0.0, lowpass), (FilterKind.HIGHPASS, highpass, 0.0))
-    return _Plan(stages, parallel, math.ceil(order / passes), design, passes)
+    return _Plan(stages, stops and len(stages) == 2, order, design, passes, each_pass)
 
 
 def apply_filter(y: np.ndarray, dt: float, settings: FilterSettings) -> np.ndarray:
@@ -190,17 +202,29 @@ def apply_filter(y: np.ndarray, dt: float, settings: FilterSettings) -> np.ndarr
     if y.size == 0 or not plan.stages:
         return y.copy()
     filled, bad = fill_nonfinite(y)
-    work = filled.astype(np.float64)
-    if plan.parallel:
-        result = sum(_filter(work, plan, stage) for stage in plan.stages)
-    else:
-        result = work
-        for stage in plan.stages:
-            result = _filter(result, plan, stage)
-    result = result.astype(y.dtype, copy=False)
+    result = _apply(filled.astype(np.float64), plan).astype(y.dtype, copy=False)
     if bad is not None:
         result[bad] = np.nan
     return result
+
+
+def zero_phase_butterworth(
+    y: np.ndarray, kind: FilterKind, low: float, high: float, order: int
+) -> np.ndarray:
+    """Butterworth filter of ``order`` that runs forwards and backwards over finite float64 data.
+
+    Unlike in :func:`apply_filter` the corners, here in cycles per sample below 0.5, are the
+    -3 dB points of each of the two passes, so that the result is 6 dB down there.
+    """
+    return _apply(y, _split(kind, low, high, order, "butterworth", 2, each_pass=True))
+
+
+def _apply(y: np.ndarray, plan: _Plan) -> np.ndarray:
+    if plan.parallel:
+        return sum(_filter(y, plan, stage) for stage in plan.stages)
+    for stage in plan.stages:
+        y = _filter(y, plan, stage)
+    return y
 
 
 def _filter(y: np.ndarray, plan: _Plan, corners: tuple[FilterKind, float, float]) -> np.ndarray:

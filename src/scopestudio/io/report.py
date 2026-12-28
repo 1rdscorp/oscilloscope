@@ -9,6 +9,7 @@ Characters that the main font lacks are taken from other installed fonts.
 
 from __future__ import annotations
 
+import itertools
 import logging
 import math
 import os
@@ -53,7 +54,7 @@ from ..core.types import (
     SpectrumSettings,
     Trace,
 )
-from ..core.units import format_compact, format_si
+from ..core.units import format_compact, format_si, si_exponent, si_prefix
 from ..decoders.base import Annotation
 from ..dsp.interpolation import decimate_window, sinc_resample
 from .exporters import MeasurementRow, describe_frame, describe_settings
@@ -83,6 +84,8 @@ _TRIGGER = HexColor("#C2410C")
 _LINE = 0.8  # points
 _MARGIN = 16 * mm
 _PADDING = 6.0  # points between margin and content, fixed in SimpleDocTemplate
+_MINUS = "\N{MINUS SIGN}"
+_TICK_LENGTH = 9  # characters that fit between two lines of the graticule
 
 
 @dataclass
@@ -555,15 +558,43 @@ def _nice_step(span: float, steps: int, mantissas: Sequence[float] = (1, 2, 5)) 
     return next(m * power for m in (*mantissas, 10) if m * power >= raw * (1 - 1e-9))
 
 
-def _axis_scale(largest: float) -> tuple[float, str]:
+def _axis_scale(largest: float, unit: str = "") -> tuple[float, str]:
     """Common factor and SI prefix for the numbers of an axis: ``0.004 -> (1000, "m")``."""
-    text = format_compact(largest, "?") if largest > 0 else "1 ?"
-    number, _, rest = text.partition(" ")
-    return (float(number) / largest if largest > 0 else 1.0), rest.rstrip("?")
+    exponent = si_exponent(largest, 4) if largest > 0 else 0
+    if unit == "s":  # nobody reads kiloseconds
+        exponent = min(exponent, 0)
+    return 10.0**-exponent, si_prefix(exponent)
 
 
-def _tick(value: float) -> str:
-    return f"{0.0 if abs(value) < 1e-9 else value:.6g}".replace("-", "\N{MINUS SIGN}")
+def _tick_labels(values: Sequence[float]) -> list[str]:
+    """Evenly spaced numbers, all with the decimals that show them to 1 % of their distance."""
+    step = min((abs(b - a) for a, b in itertools.pairwise(values)), default=0.0)
+    decimals = 0
+    if step > 0:
+        least = max(0, math.ceil(-math.log10(step) - 0.01))
+        decimals = next(
+            (d for d in (least, least + 1) if all(abs(round(v, d) - v) <= 0.01 * step for v in values)),
+            least + 2,
+        )
+    # Adding zero turns -0.0 into 0.0.
+    return [f"{round(v, decimals) + 0.0:.{decimals}f}".replace("-", _MINUS) for v in values]
+
+
+def _time_axis(start: float, stop: float) -> tuple[list[str], str]:
+    """Labels of the vertical lines of the graticule, and the caption of the axis."""
+    step = (stop - start) / H_DIVS
+    ticks = [start + i * step for i in range(H_DIVS + 1)]
+    factor, prefix = _axis_scale(max(abs(start), abs(stop)), "s")
+    labels = _tick_labels([t * factor for t in ticks])
+    offset = ""
+    if max(map(len, labels)) > _TICK_LENGTH:
+        # A short window far from zero: count from its beginning.
+        text = _tick_labels(ticks)[0].rstrip("0").rstrip(".")
+        offset = f" {_MINUS} {text[1:]} s" if text.startswith(_MINUS) else f" + {text} s"
+        factor, prefix = _axis_scale(stop - start, "s")
+        labels = _tick_labels([i * step * factor for i in range(H_DIVS + 1)])
+    per_div, step_prefix = _axis_scale(step, "s")
+    return labels, f"Time ({prefix}s){offset}, {step * per_div:.4g} {step_prefix}s/div"
 
 
 class _Plot(Flowable):
@@ -810,13 +841,11 @@ class _WaveformPlot(_Plot):
         c, f = self.canv, fonts()
         start, stop = self.window
         base = _Plot.bottom - 10
-        factor, prefix = _axis_scale(max(abs(start), abs(stop)))
+        labels, caption = _time_axis(start, stop)
         c.setFillColor(_DIM)
-        for i in range(0, H_DIVS + 1):
-            text = _tick(round((start + (stop - start) * i / H_DIVS) * factor, 6))
+        for i, text in enumerate(labels):
             f.draw(c, x + w * i / H_DIVS, base, text, 6.5, align=0.5)
-        per_div = format_compact((stop - start) / H_DIVS, "s")
-        f.draw(c, x + w / 2, base - 11, f"Time ({prefix}s), {per_div}/div", 7, align=0.5)
+        f.draw(c, x + w / 2, base - 11, caption, 7, align=0.5)
 
         for (key, trace), side in zip(self.traces.items(), (0, 1), strict=False):
             scale, position = self.scales[key]
@@ -824,8 +853,8 @@ class _WaveformPlot(_Plot):
             factor, prefix = _axis_scale(max(map(abs, values)))
             c.setFillColor(_color(key, self.settings))
             edge, align = (x - 4, 1) if side == 0 else (x + w + 4, 0)
-            for i, value in enumerate(values):
-                f.draw(c, edge, y + h * i / V_DIVS - 2.2, _tick(round(value * factor, 6)), 6.5, align=align)
+            for i, text in enumerate(_tick_labels([value * factor for value in values])):
+                f.draw(c, edge, y + h * i / V_DIVS - 2.2, text, 6.5, align=align)
             f.draw(c, edge, y + h + 6, f"{prefix}{trace.unit}", 6.5, bold=True, align=align)
 
         self._legend(x + 14, y + h + 5.5, w - 28)
@@ -967,12 +996,15 @@ class _SpectrumPlot(_Plot):
         c, f = self.canv, fonts()
         c.setFillColor(_DIM)
         factor, prefix = (1.0, "") if self.decibel else _axis_scale(high)
-        for value, py in zip(rows, ys, strict=True):
-            f.draw(c, x - 4, py - 2.2, _tick(round(value * factor, 6)), 6.5, align=1)
+        for text, py in zip(_tick_labels([value * factor for value in rows]), ys, strict=True):
+            f.draw(c, x - 4, py - 2.2, text, 6.5, align=1)
         f.draw(c, x - 4, y + h + 6, f"{prefix}{self.label}", 6.5, bold=True, align=0.3)
         factor, prefix = (1.0, "") if self.logarithmic else _axis_scale(self.stop)
-        for value in labelled:
-            text = format_compact(value) if self.logarithmic else _tick(round(value * factor, 6))
+        if self.logarithmic:
+            texts = [format_compact(value) for value in labelled]
+        else:
+            texts = _tick_labels([value * factor for value in labelled])
+        for value, text in zip(labelled, texts, strict=True):
             f.draw(c, x + float(self._position(value)) * w, y - 10, text, 6.5, align=0.5)
         f.draw(c, x + w / 2, y - 21, f"Frequency ({prefix}Hz)", 7, align=0.5)
         px = x + w

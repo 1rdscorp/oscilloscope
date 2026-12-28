@@ -1363,10 +1363,10 @@ def _build_iv_curve(component: str, frequency: float, drive: float, resistor: fl
 def _build_transistor(
     frequency: float, steps: int, gain: float, early: float, base_step: float, shunt: float
 ) -> SignalPair:
-    """Output characteristics: Vce sweeps 0 ... 5 V, the base current rises by one step per sweep."""
+    """Output characteristics: Vce sweeps 0 ... 4.8 V, the base current rises by one step per sweep."""
 
     def sweep(p: np.ndarray) -> np.ndarray:
-        return 5.0 * np.sin(math.pi * (p * steps % 1.0))
+        return 4.8 * np.sin(math.pi * (p * steps % 1.0))
 
     def collector(p: np.ndarray) -> np.ndarray:
         vce = sweep(p)

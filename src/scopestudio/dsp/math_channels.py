@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import ast
 import difflib
+import logging
 import math
 import re
 from collections.abc import Callable, Mapping, Sequence
@@ -37,9 +38,12 @@ import numpy as np
 import scipy.ndimage
 import scipy.signal
 
-from ..core.types import MathSettings, Trace
+from ..core.types import FilterKind, MathSettings, Trace
+from .filters import zero_phase_butterworth
 from .jitter import find_edges
 from .spectrum import fill_gaps
+
+log = logging.getLogger(__name__)
 
 MAX_LENGTH = 500
 MAX_DEPTH = 64
@@ -469,6 +473,12 @@ def _cumsum(grid: TimeGrid, x: _Value) -> _Value:
     return _Value(np.cumsum(fill_gaps(_array(grid, x))), x.unit)
 
 
+def _zero_phase(grid: TimeGrid, y: np.ndarray, kind: str, corners: Sequence[float], order: int) -> np.ndarray:
+    """``corners`` in Hz, below half the sample rate."""
+    low, high = (max(c * grid.dt, 1e-15) for c in (corners[0], corners[-1]))
+    return _through(y, lambda v: zero_phase_butterworth(v, FilterKind(kind), low, high, order))
+
+
 def _butterworth(grid: TimeGrid, x: _Value, kind: str, corners: Sequence[_Value], order: _Value) -> _Value:
     """Zero-phase Butterworth filter.
 
@@ -489,18 +499,7 @@ def _butterworth(grid: TimeGrid, x: _Value, kind: str, corners: Sequence[_Value]
         return _Value(np.array(y) if kind in ("lowpass", "bandstop") else np.zeros_like(y), x.unit)
     if len(f) == 2 and f[1] >= nyquist:
         kind, f = ("highpass" if kind == "bandpass" else "lowpass"), f[:1]
-    sos = scipy.signal.butter(round(poles), f if len(f) == 2 else f[0], kind, fs=1 / grid.dt, output="sos")
-    return _Value(_zero_phase(y, sos, f[0] * grid.dt), x.unit)
-
-
-def _zero_phase(y: np.ndarray, sos: np.ndarray, corner: float) -> np.ndarray:
-    """Forward and backward filtering; ``corner`` in cycles per sample sets the padding.
-
-    The record is mirrored at its ends.  The usual mirroring about the end point would
-    double the noise, or the pulse height of a PWM signal, that happens to be there.
-    """
-    padding = min(len(y) - 1, max(3 * (2 * len(sos) + 1), round(1 / corner)))
-    return _through(y, lambda v: scipy.signal.sosfiltfilt(sos, v, padtype="even", padlen=padding))
+    return _Value(_zero_phase(grid, y, kind, f, round(poles)), x.unit)
 
 
 _ORDER = _Value(np.float64(2))
@@ -550,9 +549,12 @@ def _notch(grid: TimeGrid, x: _Value, f0: _Value, q: _Value = _Value(np.float64(
     y = _array(grid, x)
     if frequency >= 0.5 / grid.dt:
         return _Value(np.array(y), x.unit)
-    b, a = scipy.signal.iirnotch(frequency, quality, fs=1 / grid.dt)
-    sos = np.concatenate([b, a])[None, :]
-    return _Value(_zero_phase(y, sos, frequency * grid.dt / quality), x.unit)
+    # Corners of a first-order band stop with its zero exactly at the frequency.
+    centre = math.tan(math.pi * frequency * grid.dt)
+    width = math.tan(math.pi * min(frequency * grid.dt / quality, 0.49)) * (1 + centre * centre)
+    upper = width / 2 + math.hypot(width / 2, centre)
+    corners = [math.atan(t) / (math.pi * grid.dt) for t in (centre * centre / upper, upper)]
+    return _Value(_zero_phase(grid, y, "bandstop", corners, 1), x.unit)
 
 
 @_function("avg(x, n)", "Moving average over n samples, centred (n is made odd)", "Filters", numbers=(1,))
@@ -1026,8 +1028,8 @@ class _Evaluator:
         args = [self.visit(arg) for arg in node.args]
         try:
             return function.impl(self.grid, *args)
-        except MathError as exc:
-            raise MathError(f"{function.name}: {exc}", self.columns[node.col_offset] + 1) from None
+        except (ValueError, ArithmeticError, MemoryError) as exc:  # MathError or from numpy and scipy
+            raise MathError(f"{function.name}: {exc}", self.columns[node.col_offset] + 1) from exc
 
 
 def _flag(truth: np.ndarray | np.bool_) -> _Value:
@@ -1055,8 +1057,13 @@ def evaluate(
     used = {k: traces[k] for k in program.names} or dict(list(traces.items())[:1])
     grid = align_traces(used, dt)
     units = {k: _parse_unit(tr.unit) for k, tr in used.items()}
-    with np.errstate(all="ignore"):
-        result = _Evaluator(grid, units, program.columns).visit(program.root)
+    try:
+        with np.errstate(all="ignore"):
+            result = _Evaluator(grid, units, program.columns).visit(program.root)
+    except MathError:
+        raise
+    except (ValueError, ArithmeticError, MemoryError) as exc:
+        raise MathError(f"The expression cannot be calculated: {exc}") from exc
     y = _array(grid, result)
     if any(y is source for source in grid.y.values()) or y.base is not None:
         y = y.copy()  # never hand out the input
@@ -1071,9 +1078,47 @@ def evaluate(
         t0=grid.t0,
         unit=unit or _format_unit(result.unit),
         label=label,
+        lsb=_step_size(program.root, traces) or 0.0,
         clipped_low=any(tr.clipped_low for tr in inputs),
         clipped_high=any(tr.clipped_high for tr in inputs),
     )
+
+
+def _step_size(node: ast.expr, traces: Mapping[str, Trace]) -> float | None:
+    """ADC step of a linear combination of traces; None where it is not defined.
+
+    Constants have the step 0.  Only sums, differences and constant factors keep the steps of the
+    converter; everything else spreads them.
+    """
+    if _constant(node) is not None:
+        return 0.0
+    if isinstance(node, ast.Name) and node.id in traces:
+        return abs(traces[node.id].lsb) or None
+    if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.UAdd | ast.USub):
+        return _step_size(node.operand, traces)
+    if not isinstance(node, ast.BinOp):
+        return None
+    if isinstance(node.op, ast.Add | ast.Sub):
+        left, right = _step_size(node.left, traces), _step_size(node.right, traces)
+        return None if left is None or right is None else left + right
+    factor, other = _constant(node.right), node.left
+    if factor is None and isinstance(node.op, ast.Mult):
+        factor, other = _constant(node.left), node.right
+    step = _step_size(other, traces)
+    if not factor or step is None or not isinstance(node.op, ast.Mult | ast.Div):
+        return None
+    return step * abs(factor) if isinstance(node.op, ast.Mult) else step / abs(factor)
+
+
+def _constant(node: ast.expr) -> float | None:
+    if isinstance(node, ast.Constant) and isinstance(node.value, int | float):
+        return float(node.value)
+    if isinstance(node, ast.Name):
+        return {"pi": math.pi, "e": math.e}.get(node.id)
+    if isinstance(node, ast.UnaryOp) and isinstance(node.op, ast.USub):
+        value = _constant(node.operand)
+        return None if value is None else -value
+    return None
 
 
 @dataclass
@@ -1110,6 +1155,9 @@ def evaluate_all(
             done[name] = evaluate(item.expression, done, dt, name=name, unit=item.unit, label=item.label)
         except MathError as exc:
             failed[name] = str(exc)
+        except Exception as exc:
+            log.debug("%s failed", name, exc_info=True)  # not an error log: this happens once per frame
+            failed[name] = f"The expression cannot be calculated: {exc}"
 
     result = MathResult()
     for name, item in known.items():

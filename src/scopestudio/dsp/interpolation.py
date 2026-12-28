@@ -32,6 +32,7 @@ def _kernel_table() -> np.ndarray:
 
 
 _KERNEL = _kernel_table()
+_HALF_WAY = _KERNEL[_PHASES // 2]
 _CHUNK = 1 << 15
 
 
@@ -61,6 +62,12 @@ def fill_nonfinite(y: np.ndarray) -> tuple[np.ndarray, np.ndarray | None]:
     gaps = np.flatnonzero(bad)
     filled[gaps] = np.interp(gaps, good, y[good]) if good.size else 0.0
     return filled, bad
+
+
+def is_constant(y: np.ndarray, low: float, high: float) -> bool:
+    """Whether the extremes ``low`` and ``high`` of ``y`` differ by rounding errors at most."""
+    relative = 1e-6 if y.dtype == np.float32 else 1e-12
+    return not high - low > relative * max(abs(low), abs(high))
 
 
 def _positions(n: int, t0: float, dt: float, t_new: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
@@ -158,6 +165,23 @@ def _reflected(y: np.ndarray, index: np.ndarray) -> np.ndarray:
     with np.errstate(invalid="ignore", over="ignore"):
         values = np.where(below, 2.0 * float(y[0]) - values, values)
         return np.where(above, 2.0 * float(y[-1]) - values, values)
+
+
+def half_way(y: np.ndarray, index: np.ndarray) -> np.ndarray:
+    """Band-limited values of ``y`` half-way between the samples ``index`` and ``index + 1``.
+
+    The interpolation of :func:`sinc_resample`, but several times faster for many values.  Above
+    0.46 of the sample rate the values come out too small, at 0.485 by half.
+    """
+    n, half = y.size, SINC_HALF_WIDTH
+    if 32 * index.size < n:
+        near = index[..., None] + np.arange(1 - half, half + 1)
+        inside = index.size == 0 or (index.min() >= half - 1 and index.max() < n - half)
+        return (y[near] if inside else _reflected(y, near)) @ _HALF_WAY
+    kind = np.result_type(y, np.float32)
+    ends = _reflected(y, np.arange(1 - half, 0)), _reflected(y, np.arange(n, n + half - 1))
+    longer = np.concatenate((ends[0], y, ends[1])).astype(kind)
+    return np.convolve(longer, _HALF_WAY.astype(kind), "valid")[index]
 
 
 def _minmax_at(y: np.ndarray, starts: np.ndarray) -> tuple[np.ndarray, np.ndarray]:

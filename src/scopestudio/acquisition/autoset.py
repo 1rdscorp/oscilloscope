@@ -48,6 +48,9 @@ _FIRST_LOOK, _LONG_LOOK, _ALIAS_LOOK = 0.12, 0.25, 0.002  # seconds
 _CERTAIN_CODES, _TONE_CODES = 14, 3
 #: Share of the AC power in one spectral line that makes a signal a tone.
 _CLEAR_TONE = 0.25
+#: Lowest bin of a spectrum in which a line means something: the main lobe of the window is
+#: two bins wide on either side.
+_RESOLVED_BIN = 3.5
 _MIN_DC_VOLTS = 0.05
 
 
@@ -216,7 +219,11 @@ def _edge_rate(y: np.ndarray, rate: float, low: float, high: float) -> float:
 
 
 def _spectral_peak(raw: np.ndarray, rate: float) -> tuple[float, float]:
-    """Frequency of the strongest line and its share (0..1) of the AC power."""
+    """Frequency of the strongest line and its share (0..1) of the AC power.
+
+    A line in the lowest bins is not resolved: with less than some periods in the record its
+    frequency is a matter of chance.  Then both are 0.
+    """
     n = 1 << min(17, int(math.log2(max(len(raw), 2))))
     if n < 64:
         return 0.0, 0.0
@@ -229,10 +236,12 @@ def _spectral_peak(raw: np.ndarray, rate: float) -> tuple[float, float]:
     if total <= 0 or not 0 < k < len(power) - 1:
         return 0.0, 0.0
     near = slice(max(k - 2, 1), k + 3)
-    share = float(power[near].sum()) / total
-    return float(
+    line = float(
         np.dot(np.arange(near.start, near.start + len(power[near])), power[near]) / power[near].sum()
-    ) * (rate / n), share
+    )
+    if line < _RESOLVED_BIN:
+        return 0.0, 0.0
+    return line * rate / n, float(power[near].sum()) / total
 
 
 def _tone(raw: np.ndarray, rate: float) -> tuple[float, float]:

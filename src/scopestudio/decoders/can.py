@@ -119,9 +119,10 @@ class _Stream:
         self.is_stuff[self.run_start[1:][self.run_length[:-1] == 5]] = True
         self.is_stuff = self.is_stuff[:count]
         self.violation = self.run_start[self.run_length >= 6] + 5  # the sixth equal bit
-        # A frame can start after enough recessive bits.
+        # A frame can start after enough recessive bits.  The record may begin with dominant ones.
+        recessive_from = signal.t_start if signal.initial else signal.edges[0]
         idle_before = np.append(
-            falls[0] - signal.t_start >= (_IDLE_BITS - 0.5) * t, recessive[:-1] >= _IDLE_BITS
+            falls[0] - recessive_from >= (_IDLE_BITS - 0.5) * t, recessive[:-1] >= _IDLE_BITS
         )
         self.sof_pulse = np.flatnonzero(idle_before)
 
@@ -193,8 +194,8 @@ class _Parser:
         self.s = stream
         self.t = stream.bit_time
         self.data_time = data_time
-        self.sample_point = sample_point
-        self.data_sample_point = data_sample_point
+        #: Length of a BRS bit that switches to the fast rate; corrected with every good frame.
+        self.brs_length = sample_point * self.t + (1 - data_sample_point) * (data_time or 0.0)
         self.good = 0  # frames with a correct CRC
         self.fd_seen = False
         self.out: list[Annotation] = []
@@ -404,6 +405,24 @@ class _Parser:
 
     # -- CAN FD ---------------------------------------------------------------------
 
+    def _data_phase_starts(self, brs_time: float, td: float) -> list[float]:
+        """Possible ends of a recessive BRS bit, the most likely first.
+
+        The bit rate changes at the sample point of BRS, which is a setting of the network.  The next
+        falling edge is a whole number of fast bits later, none if ESI is dominant as usual.  So there
+        is one candidate for every number that puts the sample point between 50 and 95 %.
+        """
+        s, t = self.s, self.t
+        expected = brs_time + self.brs_length
+        k = s.pulse_at(brs_time + 0.3 * t)
+        if k == s.falls.size:
+            return [expected]
+        edge = float(s.falls[k])
+        first = max(math.ceil((edge - brs_time - 0.95 * t) / td - 1), 0)
+        last = math.floor((edge - brs_time - 0.5 * t) / td)
+        starts = [edge - n * td for n in range(first, last + 1)] or [expected]
+        return sorted(starts, key=lambda start: abs(start - expected))
+
     def _fd(self, f: _Frame, r: int, raw_res: int, res: str, until: float, bits: bool) -> _Frame:
         """Everything after the FDF bit, sampled on the data-phase clock."""
         s, t = self.s, self.t
@@ -431,21 +450,15 @@ class _Parser:
         head = "".join(map(str, self.level[r : raw_res + 1])) + str(int(f.brs))
         head_stuff = sum(self.stuffed[r : raw_res + 1])
         td = self.data_time if f.brs else t
-        starts = [brs_time + t]
-        if f.brs:
-            starts = [brs_time + self.sample_point * t + (1 - self.data_sample_point) * td]
-            k = s.pulse_at(brs_time + 0.3 * t)
-            if k < s.falls.size:
-                # The sample points of the network are not known exactly, but ESI is nearly
-                # always dominant, so its edge marks the start of the data phase as well.
-                edge = float(s.falls[k])
-                starts = [edge] if abs(edge - starts[0]) < 0.5 * td else [starts[0], edge]
+        starts = self._data_phase_starts(brs_time, td) if f.brs else [brs_time + t]
         trials: list[_FdTail] = []
         for start in starts:
             trials.append(_FdTail(self, f, head, head_stuff, brs_time, start, td, until))
             if trials[-1].frame.crc_ok:
                 break
         best = trials[-1] if trials[-1].frame.crc_ok else trials[0]
+        if f.brs and best.frame.crc_ok:
+            self.brs_length = best.brs_length
         if bits:
             self.add_bit(a, brs_time, 0, bool(self.stuffed[raw_res]))
             self.add_bit(brs_time, best.start, int(f.brs), False)
@@ -472,6 +485,7 @@ class _FdTail:
         self.td = data_time
         self.until = until
         self.start = start
+        self.brs_length = start - brs_time
         self.used = 0  # raw bits that belong to the frame, up to the end of the CRC
         self.stuffed: set[int] = set()
         self.frame = f = replace(parent, stop=start, out=list(parent.out), data=[])
@@ -607,15 +621,16 @@ class _FdTail:
         self._trailer(self.t1[end - 1])
 
     def _trailer(self, delimiter: float) -> None:
-        """The bus returns to the nominal bit time at the sample point of the CRC delimiter."""
+        """The bus returns to the nominal bit time at the sample point of the CRC delimiter, the
+        reverse of what happens in BRS."""
         f, p = self.frame, self.p
         t, signal, falls, rises = p.t, p.s.signal, p.s.falls, p.s.rises
         if f.brs:
-            ack = delimiter + p.data_sample_point * self.td + (1 - p.sample_point) * t
+            ack = delimiter + self.td + t - self.brs_length
         else:
             ack = delimiter + t
         k = p.s.pulse_at(delimiter + 0.3 * self.td)
-        f.ack = k < falls.size and falls[k] < ack + 0.7 * t
+        f.ack = bool(k < falls.size and falls[k] < ack + 0.7 * t)
         if not f.ack and ack + 0.7 * t > signal.t_stop:
             return
         if f.ack:

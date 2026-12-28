@@ -518,8 +518,10 @@ def test_export_ranges(path, tmp_path, monkeypatch):
             loaded = load_any(tmp_path / name)
             y = next(iter(loaded.traces.values())).y
             expected = whole["CH2"].y
-            if name == "y.wav":  # sound files cannot hold nan
-                expected = np.nan_to_num(expected)
+            if name == "y.wav":  # sound files cannot hold nan: the last value goes on
+                gap = np.isnan(expected)
+                assert gap[30_000:40_000].all() and gap.sum() == 10_000
+                expected = np.where(gap, expected[29_999], expected)
             np.testing.assert_allclose(y, expected, atol=1e-6)
 
         # A cut keeps the raw data and the gap.
@@ -746,7 +748,7 @@ def test_resume_repairs_the_cut_line(tmp_path, world):
     assert os.listdir(tmp_path) == ["x.csv"]
     rows = rows_of(path)
     assert [r[3] for r in rows[1:]] == ["0", "1", "2", "7"]
-    assert [float(r[1]) for r in rows[1:]] == [1, 2, 3, 100]
+    assert [float(r[1]) for r in rows[1:]] == [1, 2, 3, 101]  # 3 + 97 + 1 seconds after the start
 
 
 def test_other_columns_start_a_new_file(tmp_path, world):

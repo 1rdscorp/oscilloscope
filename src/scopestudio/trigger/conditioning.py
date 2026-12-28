@@ -348,8 +348,19 @@ class EdgeTrack:
     which :meth:`settle` was called.
     """
 
-    def __init__(self, signal: ConditionedSignal, level: float, hysteresis: float, origin: int = 0) -> None:
-        """Scanning starts at ``origin``, where the comparator state is already the right one."""
+    def __init__(
+        self,
+        signal: ConditionedSignal,
+        level: float,
+        hysteresis: float,
+        origin: int = 0,
+        before: float | None = None,
+    ) -> None:
+        """Scanning starts at ``origin``, where the comparator state is already the right one.
+
+        ``before`` is the last value outside the hysteresis band that the signal had before the
+        record began.  It counts if all samples up to ``origin`` lie inside the band.
+        """
         half = 0.5 * max(0.0, hysteresis)
         number = signal.dtype.type
         self._signal = signal
@@ -362,6 +373,9 @@ class EdgeTrack:
         self._back_block = _FIRST_BACK_BLOCK
         while self._first < 0 and self.extend_back():
             pass
+        if self._first < 0 and before is not None and not self._lo <= number(before) <= self._hi:
+            self._first = self._last = 0
+            self._initial = self._final = bool(number(before) > self._hi)
 
     @property
     def positions(self) -> np.ndarray:
@@ -412,8 +426,13 @@ class EdgeTrack:
         self._last, self._final = scan.last + start, _final_state(scan)
 
     def _between(self, i0: int, i1: int, rising: bool) -> np.ndarray:
-        """The edge whose two decided samples ``i0`` and ``i1`` lie in different blocks."""
+        """The edge whose two decided samples ``i0`` and ``i1`` lie in different blocks.
+
+        If the level was crossed before the record began, ``i0`` = 0 stands for that instant.
+        """
         y = self._signal.read(i0, i1 + 1)
+        if not np.any(y[:-1] < self._level if rising else y[:-1] > self._level):
+            return np.array([float(i0)])
         return i0 + _last_crossing(y, np.array([i1 - i0]), self._level, rising)
 
     def settle(self, stop: int) -> None:

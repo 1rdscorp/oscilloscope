@@ -60,9 +60,11 @@ from ..device.base import (
     ScopeDevice,
 )
 from ..dsp.math_channels import evaluate
-from ..trigger.engine import TriggerInput, find_triggers
+from ..trigger.conditioning import ConditionedSignal
+from ..trigger.engine import TriggerInput, find_triggers, hysteresis_width
 from . import planner
 from .history import FrameHistory
+from .messages import message_seconds
 from .planner import AcquisitionPlan
 from .processing import (
     AC_CORNER_HZ,
@@ -86,7 +88,8 @@ log = logging.getLogger(__name__)
 T = TypeVar("T")
 StreamTap = Callable[[np.ndarray, bool, AcquisitionPlan], None]
 #: ``finder(signals, dt, units_per_div, trigger, start, stop, max_hits)`` returns ascending
-#: sample positions in ``[start, stop)``; see :func:`scopestudio.trigger.engine.find_triggers`.
+#: sample positions in ``[start, stop)``.  A replacement for
+#: :func:`scopestudio.trigger.engine.find_triggers`, for tests and experiments.
 TriggerFinder = Callable[
     [dict[str, np.ndarray], float, dict[str, float], TriggerSettings, int, int, int | None], np.ndarray
 ]
@@ -100,19 +103,14 @@ _ROLL_STEPS = 2000
 _REFINE_LIMIT = 5000
 #: More trigger events than this in one search are pointless for a display.
 _DENSE_HITS = 2000
-
-
-def _find_triggers(
-    signals: dict[str, np.ndarray],
-    dt: float,
-    units_per_div: dict[str, float],
-    trigger: TriggerSettings,
-    start: int,
-    stop: int,
-    max_hits: int | None,
-) -> np.ndarray:
-    data = TriggerInput(signals=signals, dt=dt, volts_per_div=units_per_div)
-    return find_triggers(data, trigger, start=start, stop=stop, max_hits=max_hits)
+#: Couplings that filter the signal in front of the comparator.
+_FILTERED = (TriggerCoupling.AC, TriggerCoupling.LF_REJECT, TriggerCoupling.HF_REJECT)
+#: These analyse whole waveforms instead of comparing with the trigger level.
+_WAVEFORM_TRIGGERS = (TriggerType.VIDEO, TriggerType.SERIAL)
+#: These fire at nothing but edges through their only level.
+_EDGE_TRIGGERS = (TriggerType.EDGE, TriggerType.PULSE, TriggerType.INTERVAL, TriggerType.NTH_EDGE)
+#: These compare one signal with two levels.
+_TWO_LEVEL_TRIGGERS = (TriggerType.WINDOW, TriggerType.RUNT, TriggerType.SLOPE)
 
 
 def spaced(hits: np.ndarray, gap: float, not_before: float = -math.inf) -> np.ndarray:
@@ -158,10 +156,19 @@ class RawRecord:
     overrun: bool = False
     dc: dict[str, float] = field(default_factory=dict)  # mean volts, for AC coupling in software
     seq: int = 0  # of the frame that was made from it
+    #: Losses inside the data of a roll recording, ascending: index of the first sample after the
+    #: loss, and how many samples are missing.  ``zero`` counts from the last sample backwards.
+    gaps: tuple[tuple[int, int], ...] = ()
 
     @property
     def end(self) -> int:
         return self.start + self.data.shape[1]
+
+    def run_around(self, index: int) -> tuple[int, int]:
+        """First and last (exclusive) sample of the gap-free run that contains sample ``index``."""
+        borders = [i for i, _ in self.gaps]
+        k = bisect.bisect_right(borders, index)
+        return borders[k - 1] if k else self.start, borders[k] if k < len(borders) else self.end
 
     def read(self, channel_index: int, start: int, stop: int) -> np.ndarray:
         if start < self.start or stop > self.end:
@@ -185,9 +192,16 @@ class _Store:
         self._raw = 0
         self._started = 0.0  # perf_counter and Unix time at stream time ``begin``
         self._wall = 0.0
-        #: (sample index, seconds missing before it); replaced or appended to, never edited,
-        #: because the engine thread reads it at the same time.
-        self._breaks: list[tuple[int, float]] = []
+        self._drift = 0.0  # what the wall clock is ahead of the samples, with smallest delay seen lately
+        self._delay, self._review = math.inf, 0.0  # smallest delay since the last correction; next one
+        self._paused = False
+        #: (sample index, seconds missing before it in all, seconds missing right before it);
+        #: replaced or appended to, never edited, because the engine thread reads it at the same time.
+        self._breaks: list[tuple[int, float, float]] = []
+
+    def pause(self) -> None:
+        """The stream is interrupted on purpose; the next samples do not follow the stored ones."""
+        self._paused = True
 
     def append(self, samples: np.ndarray, discontinuity: bool) -> None:
         now, n = time.perf_counter(), len(samples)
@@ -196,19 +210,57 @@ class _Store:
         rate = self.plan.sample_rate
         if self._raw == 0:
             self._started, self._wall = now - n / rate, time.time() - n / rate
-        elif discontinuity:
+        elif discontinuity or self._paused:
+            discontinuity = True
             # How long the gap was is only known from the clock, within some milliseconds.
-            missing = self._breaks[-1][1] if self._breaks else 0.0
+            before = missing = self._missing
             if self.decimator:
                 missing += self.decimator.pending / rate
                 self.decimator.reset()
-            late = now - self._started - (self._raw + n) / rate
-            self.gaps += self.plan.block == 0
-            self._breaks.append((self.ring.end, max(missing, late)))
+            missing = max(missing, now - self._started - (self._raw + n) / rate)
+            self.gaps += self.plan.block == 0 and not self._paused
+            self._breaks.append((self.ring.end, missing, missing - before))
             if len(self._breaks) > 8192:
                 self._breaks = self._breaks[4096:]
+            self._drift, self._delay = 0.0, math.inf  # it has become part of the gap
+        self._paused = False
         self._raw += n
+        self._follow_clock(now)
         self.ring.append(self.decimator.push(samples) if self.decimator else samples, discontinuity)
+
+    @property
+    def _missing(self) -> float:
+        """Seconds that all reported gaps lasted together."""
+        return self._breaks[-1][1] if self._breaks else 0.0
+
+    def _follow_clock(self, now: float) -> None:
+        """Correct the wall time now and then, or it would drift away from the real time.
+
+        The crystal of the scope is not exact, and at high rates samples may be lost without
+        notice.  The data that arrived with the smallest delay tell the time best.
+        """
+        delay = now - self._started - self._raw / self.plan.sample_rate - self._missing
+        self._delay = min(self._delay, delay)
+        if now >= self._review:
+            if self._review:
+                self._drift = self._delay
+            self._delay, self._review = math.inf, now + 0.25
+
+    def gaps_between(self, start: int, stop: int) -> tuple[tuple[int, int], ...]:
+        """Gaps in the samples ``start <= i < stop``: first sample behind it, samples missing."""
+        rate = self.plan.storage_rate
+        return tuple((i, max(1, round(gap * rate))) for i, _, gap in self._breaks if start < i < stop)
+
+    def start_of(self, end: int, span: int) -> int:
+        """The oldest stored sample less than ``span`` samples of time before ``end``."""
+        missing = 0
+        for index, lost in reversed(self.gaps_between(self.ring.first, end)):
+            if end - index + missing >= span:
+                break
+            if end - index + missing + lost >= span:
+                return index
+            missing += lost
+        return max(self.ring.first, end - span + missing)
 
     def time_of(self, index: float) -> float:
         """Seconds since the stream started; exact between gaps."""
@@ -217,7 +269,7 @@ class _Store:
         return self._begin + index / self.plan.storage_rate + (breaks[i][1] if i >= 0 else 0.0)
 
     def wall_time_of(self, index: float) -> float:
-        return self._wall + self.time_of(index) - self._begin
+        return self._wall + self._drift + self.time_of(index) - self._begin
 
     def lost_before(self, run_start: int, first: int, span: int) -> bool:
         """Did a loss end less than ``span`` samples before sample ``first``?"""
@@ -262,6 +314,11 @@ class TriggerSearch:
     near the end of the data may still turn out to be noise within the hysteresis band, so
     the search stops at the last sample that lies clearly on one side of the trigger level
     and continues there next time.  This way no event is lost or reported twice.
+
+    Data that were reduced before they were stored come as mean, minimum and maximum of every
+    block.  The trigger sees both extremes, one after the other, so that it does not miss a
+    glitch that the trace shows; one block is then the resolution of all times.  Only HF
+    reject, math channels and everything that works on whole waveforms use the mean.
     """
 
     def __init__(
@@ -270,20 +327,18 @@ class TriggerSearch:
         settings: ScopeSettings,
         calibration: Calibration,
         *,
-        finder: TriggerFinder = _find_triggers,
+        finder: TriggerFinder | None = None,
         evaluator: MathEvaluator = evaluate,
         dc: Mapping[str, float] | None = None,
     ) -> None:
         self.plan, self.settings = plan, settings
         self.trigger = settings.trigger
         self._without_dc = _ac_triggered(settings, plan)
-        if self.trigger.coupling is TriggerCoupling.AC and (
-            set(planner.trigger_sources(settings)) <= set(plan.channels)
-        ):
+        sources = planner.trigger_sources(settings)
+        if self.trigger.coupling is TriggerCoupling.AC and set(sources) <= set(plan.channels):
             self.trigger = replace(self.trigger, coupling=TriggerCoupling.DC)
         self._finder, self._evaluator = finder, evaluator
         self.dc = dc if dc is not None else {}
-        sources = planner.trigger_sources(settings)
         needed = planner.referenced_channels(sources, settings)
         self._channels = tuple(c for c in plan.channels if c in needed)
         self._math = tuple(s for s in sources if s.startswith("MATH"))
@@ -291,104 +346,114 @@ class TriggerSearch:
             c: ChannelScale.of(calibration, c, plan.range_of(c), plan.sample_rate) for c in self._channels
         }
         self.units_per_div = {c: settings.channel(c).units_per_div for c in self._channels}
+        self._lsb = {c: s.volts_per_count * abs(settings.channel(c).scale) for c, s in self._scales.items()}
         for name in self._math:
             index = int(name[4:]) - 1
             if index < len(settings.math):
                 self.units_per_div[name] = settings.math[index].units_per_div
-        self._spans(plan.storage_rate)
-        self._levels = self._trigger_levels()
+        extremes = (
+            plan.stream_decimation > 1
+            and self.trigger.coupling is not TriggerCoupling.HF_REJECT
+            and self.trigger.type not in _WAVEFORM_TRIGGERS
+            and not self._math
+        )
+        #: Values in the buffers per stored sample.
+        self._per = 2 if extremes else 1
+        self._dt = 1.0 / (plan.storage_rate * self._per)
+        self._filtered = self.trigger.coupling in _FILTERED
+        self._levels = {
+            name: levels
+            for name, levels in self._trigger_levels().items()
+            if name in (*self._channels, *self._math)
+        }
         self._bands = self._hysteresis_bands()
-        self._size = 2 * self.context + 2 * self.piece
+        self._spans(plan.storage_rate)
+        self._size = self.context + max(self.context, self.patience) + 2 * self.piece
         # Reading older context again after a jump must not race with the ring's writer.
         self._look_back = min(self.context, plan.capacity // 3)
-        self._buffers = {n: np.empty(self._size, np.float32) for n in (*self._channels, *self._math)}
+        self._buffers = {
+            n: np.empty(self._size * self._per, np.float32) for n in (*self._channels, *self._math)
+        }
         self.reset(0, 0)
 
     def _spans(self, rate: float) -> None:
         """Choose, in samples, how far the search looks back and how much it does at a time."""
         t, screen = self.trigger, self.plan.screen_seconds
         extent = min(max(0.05, screen) * rate, 1e6)
+        patience = max(extent, min(0.25 * rate, 1.2e6))
         hop, tail = 0.008 * rate, 0.0
         timed = max(
             t.time_min, t.time_max if t.condition in (TimeCondition.INSIDE, TimeCondition.OUTSIDE) else 0
         )
         if t.type in (TriggerType.EDGE, TriggerType.WINDOW):
             timed = 0.0
+        memory = min(1.1 * timed * rate, 1.2 * planner.TRIGGER_SAMPLES)
         if t.type is TriggerType.VIDEO:
             # Lines are counted from a vertical sync, which may be a field away on either side.
             extent, tail = 0.045 * rate, (0.0225 if t.video_line > 0 else 0.0015) * rate
-            hop = 0.01 * rate
+            hop = (0.02 if t.video_line > 0 else 0.01) * rate
         elif t.type is TriggerType.SERIAL:
-            # A frame cut in half looks like an error, so the end is left for the next time.
-            extent = min(min(max(0.02, 2 * screen), 0.5) * rate, 2e6)
-            tail = hop = extent / 4
+            # Events inside a message are only known when it is complete, and one that is cut in
+            # half looks like an error.  So its end is left for the next time.
+            message = message_seconds(t.serial, screen)
+            extent = min(max(0.02, min(2 * screen, 0.5), 2 * message) * rate, 2e6)
+            tail = hop = max(extent / 4, min(message * rate, extent / 2))
         else:
-            extent += min(1.1 * timed * rate, 1.2 * planner.TRIGGER_SAMPLES)
+            extent += memory
             hop = max(hop, timed * rate / 4)
-        if t.coupling in (TriggerCoupling.AC, TriggerCoupling.LF_REJECT, TriggerCoupling.HF_REJECT):
-            tail = max(tail, 40e-6 * rate, min(2e-3, screen / 20) * rate)
+        if self._filtered:
+            # The filters see up to 15 us or, at low rates, 10 samples of the future.
+            tail = max(tail, 40e-6 * rate, 12, min(2e-3, screen / 20) * rate)
         if self._math:
             self.overlap = int(min(max(0.002 * rate, 64), 4096))
             tail = max(tail, self.overlap // 4)
+        if self._per > 1:
+            tail = max(tail, 1)  # the order of the extremes depends on the next block
         self.context = int(max(extent, 4096))
-        self.piece = max(1 << 18, self.context // 2)
         self.tail = min(math.ceil(tail), self.context // 2)
+        self.piece = max(1 << 18, self.context // 2)
         self.hop = max(1, min(math.ceil(hop), self.piece))
-        #: How far back the search for a settled sample goes; at least the time in which a
-        #: slow signal crosses the hysteresis band.
+        self.piece = max(self.piece, self.hop + self.tail)
+        #: How long the search waits for a signal to leave the hysteresis band, i.e. how old an
+        #: edge can be when it is reported.
+        self.patience = int(max(patience, 4096))
+        #: After this time it reports what does not depend on the signal inside the band.
         self.guard = self.tail + int(min(max(0.02, screen / 4) * rate, self.context / 2, 1 << 19)) + 16
+        self._memory = int(memory) + self.guard  # samples that decide about an event besides the levels
 
     def _trigger_levels(self) -> dict[str, list[float]]:
-        """The levels at which the samples themselves are compared, per source.
-
-        Empty if the signal is filtered first or the trigger is not about levels.
-        """
+        """The levels per source; empty if the trigger is not about levels."""
         t = self.trigger
-        if t.coupling not in (TriggerCoupling.DC, TriggerCoupling.NOISE_REJECT):
-            return {}
-        if t.type in (TriggerType.VIDEO, TriggerType.SERIAL):
+        if t.type in _WAVEFORM_TRIGGERS:
             return {}
         if t.type is TriggerType.PATTERN:
             levels = {"CH1": [t.level_ch1], "CH2": [t.level_ch2]}
             return {name: levels[name] for name in planner.trigger_sources(self.settings)}
-        two = t.type in (TriggerType.WINDOW, TriggerType.RUNT, TriggerType.SLOPE)
-        return {t.source: [t.level, t.level2] if two else [t.level]}
+        return {t.source: [t.level, t.level2] if t.type in _TWO_LEVEL_TRIGGERS else [t.level]}
 
     def _hysteresis_bands(self) -> dict[str, list[tuple[float, float]]]:
         """The ranges in which a sample does not yet decide about a crossing."""
-        divisions = abs(self.trigger.hysteresis_div)
-        if self.trigger.coupling is TriggerCoupling.NOISE_REJECT:
-            divisions = max(2 * divisions, 0.6)
         bands = {}
         for name, levels in self._levels.items():
-            half = 0.51 * divisions * self.units_per_div.get(name, 0.0)
+            half = 0.51 * hysteresis_width(self.trigger, self.units_per_div.get(name, 0.0))
             bands[name] = [(v - half, v + half) for v in levels]
         return bands
-
-    def _no_edge(self, begin: int, stop: int) -> bool:
-        """Is it certain without a search that the signals cross no level in a part of the data?
-
-        Saves most of the work while the input is quiet.
-        """
-        if not self._levels or self.trigger.type is TriggerType.TIMEOUT:
-            return False
-        for name, levels in self._levels.items():
-            y = self._buffers[name][max(0, begin - 1) : stop]
-            low, high = float(y.min()), float(y.max())
-            if low < high and not all(high < np.float32(v) or low > np.float32(v) for v in levels):
-                return False
-            if math.isnan(low):
-                return False
-        return True
 
     # -- position ----------------------------------------------------------------------
 
     def reset(self, at: int, run_start: int) -> None:
         """Continue the search at sample ``at`` of the gap-free run that begins at ``run_start``."""
-        self.position = at  # everything before has been searched
+        self.position = at  # all events before are known; edges behind it may be undecided still
         self.run_start = run_start
         self._base = self.end = max(run_start, at - self._look_back)  # samples held in the buffers
         self._last_hit = -math.inf
+        self._examined = self._tried = at  # looked at for edges, and for what does not wait for them
+        self._scanned = self._base  # looked at for samples outside the hysteresis bands
+        #: Per source the last such sample and its value, and the value of the last one before
+        #: ``position``: the side on which the signal was before it entered the band.
+        self._decided: dict[str, tuple[int, float]] = {}
+        self._before: dict[str, float] = {}
+        self._rest: tuple[int, int] = -1, at  # band in which the last source stays, and since when
 
     @property
     def reached(self) -> int:
@@ -397,6 +462,11 @@ class TriggerSearch:
         After a reset the buffers first take in older samples once more, as context.
         """
         return max(self.end, self.position)
+
+    @property
+    def latency(self) -> int:
+        """Samples that usually arrive after an event before it is reported."""
+        return self.hop + self.tail
 
     def ignore_until(self, position: float) -> None:
         """Do not report the event at ``position`` (again) or any before it."""
@@ -420,61 +490,124 @@ class TriggerSearch:
         """
         target = min(stop, self.reached + self.piece)
         final = final and target == stop
-        if target - self.position < self.hop + self.tail and not final:
+        if target - self._examined < self.latency and not final:
             return np.empty(0)
         self._load(reader, target)
-        n = self.end - self._base
-        begin = self.position - self._base
-        settled = n if final else max(begin, self._settled(n))
-        if settled <= begin:
+        newest = self.end if final else max(self._examined, self.end - self.tail)
+        self._examined = newest
+        start = self.position
+        settled = newest if final else self._last_decided(newest)
+        end = settled
+        if settled <= start:
+            start = max(start, self._tried)
+        if not final and self.trigger.type not in _EDGE_TRIGGERS:
+            # Some events come from another source or level than the one that is undecided.
+            end = self._tried = max(settled, self._tried, newest - self.guard)
+            if self.trigger.type in _TWO_LEVEL_TRIGGERS and self._rest[1] < start:
+                end = start  # nothing happens as long as the signal rests at one level
+        known, before = max(self._base, self.position - self.context), dict(self._before)
+        if settled <= self.position and self.trigger.type not in _TWO_LEVEL_TRIGGERS:
+            # The side on which a source was last is known, so there is no need to look for it.
+            known = max(known, start - self._memory)
+            before |= {name: value for name, (index, value) in self._decided.items() if index < known}
+        self._move(max(settled, newest - self.patience))
+        if end <= start or self._no_edge(start):
             return np.empty(0)
-        self.position = self._base + settled
-        if self._no_edge(begin, n):
-            return np.empty(0)
-        skip = max(0, begin - self.context)
-        hits = self._finder(
-            {name: buffer[skip:n] for name, buffer in self._buffers.items()},
-            1.0 / self.plan.storage_rate,
-            self.units_per_div,
-            self.trigger,
-            begin - skip,
-            settled - skip,
-            max_hits,
-        )
-        hits = np.asarray(hits, dtype=np.float64) + (self._base + skip)
+        hits = self._search(known, start, end, max_hits, before)
         # Filtered signals change minutely with the amount of data; do not count that twice.
-        hits = hits[hits > self._last_hit + 0.5]
+        hits = hits[hits > self._last_hit + 0.5 / self._per]
         if len(hits):
             self._last_hit = float(hits[-1])
         return hits
 
+    def _search(
+        self, known: int, start: int, stop: int, max_hits: int | None, before: dict[str, float]
+    ) -> np.ndarray:
+        """Events from ``start`` to ``stop``; the finder gets the samples from ``known`` on."""
+        per = self._per
+        view = slice((known - self._base) * per, (self.end - self._base) * per)
+        signals = {name: buffer[view] for name, buffer in self._buffers.items()}
+        span = (start - known) * per, (stop - known) * per
+        if self._finder is not None:
+            hits = self._finder(signals, self._dt, self.units_per_div, self.trigger, *span, max_hits)
+        else:
+            data = TriggerInput(
+                signals, self._dt, self.units_per_div, adapt_hysteresis=False, before=before, lsb=self._lsb
+            )
+            hits = find_triggers(data, self.trigger, start=span[0], stop=span[1], max_hits=max_hits)
+        hits = np.asarray(hits, dtype=np.float64)
+        if per > 1:
+            hits = (hits - 0.5) / per  # both values of a block are a quarter off its centre
+        return hits + known
+
+    def _move(self, position: int) -> None:
+        if position > self.position:
+            self.position = position
+            for name, (index, value) in self._decided.items():
+                if index < position:
+                    self._before[name] = value
+
+    # -- buffers -----------------------------------------------------------------------
+
     def _load(self, reader: SampleReader, stop: int) -> None:
         if stop - self._base > self._size:
             keep = max(self._base, min(self.position - self.context, self.end))
-            shift, held = keep - self._base, self.end - keep
+            a, b = ((i - self._base) * self._per for i in (keep, self.end))
             for buffer in self._buffers.values():
-                buffer[:held] = buffer[shift : shift + held]
+                buffer[: b - a] = buffer[a:b]
             self._base = keep
         previous = self.end - self._base
         for name in self._channels:
-            raw = reader.read(_column(self.plan, name), self.end, stop)
-            volts = to_volts(raw, self._scales[name])
-            y = apply_channel(
-                volts,
-                1.0 / self.plan.storage_rate,
-                self.settings.channel(name),
-                hardware_ac=self.plan.hardware_ac(name),
-                dc=self.dc.get(name),
-                filtered=False,
-            )
-            if name in self._without_dc:
-                hidden = self.dc.get(name)
-                hidden = float(volts.mean()) if hidden is None else hidden
-                y -= np.float32(hidden * self.settings.channel(name).scale)
-            self._buffers[name][previous : previous + len(y)] = y
+            if self._per > 1:
+                # The last block gets its final order now that its successor is known.
+                begin = max(self._base, self.end - 2)
+                y = self._alternating(reader, name, begin, stop)
+                skip = 2 * max(0, self.end - 1 - begin)
+                at = 2 * (begin - self._base) + skip
+                self._buffers[name][at : at + len(y) - skip] = y[skip:]
+            else:
+                y, _, _ = self._units(reader, name, self.end, stop)
+                self._buffers[name][previous : previous + len(y)] = y
         self.end = stop
         if self._math:
             self._load_math(previous)
+
+    def _units(
+        self, reader: SampleReader, name: str, start: int, stop: int
+    ) -> tuple[np.ndarray, np.ndarray, np.float32]:
+        """Samples in channel units as the trigger sees them, in volts, and the factor between both."""
+        settings = self.settings.channel(name)
+        volts = to_volts(reader.read(_column(self.plan, name), start, stop), self._scales[name])
+        y = apply_channel(
+            volts,
+            1.0 / self.plan.storage_rate,
+            settings,
+            hardware_ac=self.plan.hardware_ac(name),
+            dc=self.dc.get(name),
+            filtered=False,
+        )
+        if name in self._without_dc:
+            hidden = self.dc.get(name)
+            hidden = float(volts.mean()) if hidden is None else hidden
+            y -= np.float32(hidden * settings.scale)
+        return y, volts, np.float32(0.0 if settings.coupling is Coupling.GND else settings.scale)
+
+    def _alternating(self, reader: SampleReader, name: str, start: int, stop: int) -> np.ndarray:
+        """Both extremes of every block, in the order that fits the blocks around it.
+
+        A step then stays a single step, and a pulse inside a block returns to where it came from.
+        """
+        y, volts, factor = self._units(reader, name, start, stop)
+        column = _column(self.plan, name)
+        a, b = (
+            y + (to_volts(reader.read(column + k, start, stop), self._scales[name]) - volts) * factor
+            for k in (1, 2)
+        )
+        falling = np.append(y[1:], y[-1:]) < np.append(y[:1], y[:-1])
+        result = np.empty(2 * len(y), np.float32)
+        in_order = falling != (factor >= 0)  # inverted, the minimum has become the maximum
+        result[0::2], result[1::2] = np.where(in_order, a, b), np.where(in_order, b, a)
+        return result
 
     def _load_math(self, previous: int) -> None:
         """Math on the new samples, with some overlap because functions act at their borders."""
@@ -482,11 +615,18 @@ class TriggerSearch:
         keep = max(0, previous - self.overlap // 2) if begin else 0
         n, dt = self.end - self._base - begin, 1.0 / self.plan.storage_rate
         traces = {
-            c: Trace(c, self._buffers[c][begin : begin + n], dt, unit=self.settings.channel(c).unit)
+            c: Trace(
+                c,
+                self._buffers[c][begin : begin + n],
+                dt,
+                unit=self.settings.channel(c).unit,
+                lsb=self._lsb[c],
+            )
             for c in self._channels
         }
         for name in self._math:
             result = self._math_trace(name, traces, ())
+            self._lsb[name] = result.lsb
             y = result.y
             if len(y) != n or not math.isclose(result.dt, dt, rel_tol=1e-9):
                 y = np.interp(np.arange(n) * dt, result.t, y) if len(y) else np.full(n, math.nan)
@@ -504,27 +644,60 @@ class TriggerSearch:
             inputs[other] = self._math_trace(other, traces, (*path, name))
         return self._evaluator(expression, inputs)
 
-    def _settled(self, n: int) -> int:
-        """Buffer index up to which no later sample can change the result."""
-        settled = n - self.tail
-        floor = max(0, n - self.guard, self.position - self._base)
+    # -- what is settled ---------------------------------------------------------------
+
+    def _no_edge(self, begin: int) -> bool:
+        """Is it certain without a search that the signals cross no level from ``begin`` on?
+
+        Saves most of the work while the input is quiet.
+        """
+        if not self._levels or self._filtered or self.trigger.type is TriggerType.TIMEOUT:
+            return False
+        for name, levels in self._levels.items():
+            first, last = ((i - self._base) * self._per for i in (begin, self.end))
+            y = self._buffers[name][max(0, first - 1) : last]
+            low, high = float(y.min()), float(y.max())
+            if low < high and not all(high < np.float32(v) or low > np.float32(v) for v in levels):
+                return False
+            if math.isnan(low):
+                return False
+        return True
+
+    def _last_decided(self, newest: int) -> int:
+        """The sample before ``newest`` up to which no later sample can change the result.
+
+        From there on, or later, every source has been outside its hysteresis bands.
+        """
+        if not self._bands:
+            return newest
+        base, per = self._base, self._per
         for name, bands in self._bands.items():
-            y, stop, size = self._buffers.get(name), settled, 4096
-            if y is None:
-                continue
-            settled = floor
+            y, offset = self._buffers[name], 0
+            if self._filtered:
+                offset = max(0, self.position - self.context - base) * per
+                y = ConditionedSignal(y[offset : (self.end - base) * per], self._dt, self.trigger.coupling)
+            floor, stop, size = (self._scanned - base) * per, (newest - base) * per, 4096
+            low_end, high_end = math.inf, -math.inf
             while stop > floor:
                 begin = max(floor, stop - size)
-                part = y[begin:stop]
+                part = y.read(begin - offset, stop - offset) if self._filtered else y[begin:stop]
+                low_end, high_end = np.minimum(low_end, part.min()), np.maximum(high_end, part.max())
                 decided = np.ones(len(part), bool)
                 for low, high in bands:
                     decided &= (part < low) | (part > high)
                 index = np.flatnonzero(decided)
                 if len(index):
-                    settled = begin + int(index[-1])
+                    i = int(index[-1])
+                    self._decided[name] = base + (begin + i) // per, float(part[i])
                     break
                 stop, size = begin, size * 4
-        return settled
+            inside = [k for k, (low, high) in enumerate(bands) if low <= low_end and high_end <= high]
+            if not inside:
+                self._rest = -1, newest
+            elif inside[0] != self._rest[0]:
+                self._rest = inside[0], self._scanned
+        self._scanned = newest
+        return min(self._decided.get(name, (self.position, 0.0))[0] for name in self._bands)
 
 
 # --------------------------------------------------------------------------------------
@@ -564,12 +737,71 @@ def build_traces(
 
     ``plan`` supplies the reduction and the list of traces; range and rate are those with
     which the record was taken.  Other samples of the record only help the filters settle.
+    Where samples were lost the traces are NaN for the time that is missing.
     """
+    n, gaps = plan.frame_decimation, [g for g in record.gaps if first < g[0] < last]
+    if not gaps:
+        last = first + (last - first) // n * n
+        bounds = record.run_around(first)
+        return _build_run(record, first, last, bounds, settings, plan, calibration, roll)
+    parts, missing, stop = [], 0, last
+    for index, lost in (*reversed(gaps), (first, 0)):
+        # Whole groups of ``n`` samples, counted from the last sample over all gaps.
+        a = index + (last - index + missing) % n
+        b = stop - (n - (last - stop + missing) % n) % n
+        if a < b:
+            part = replace(record, zero=record.zero + missing)
+            bounds = record.run_around(index)
+            traces = _build_run(part, a, b, bounds, settings, plan, calibration, roll)
+            parts.append(((a - missing - last) // n, traces))
+        missing, stop = missing + lost, index
+    return _joined(parts[::-1]) if parts else {}
+
+
+def _joined(parts: list[tuple[int, dict[str, Trace]]]) -> dict[str, Trace]:
+    """One trace per channel out of pieces; they come with their positions, counted in samples."""
+    (start, first), (end, last) = parts[0], parts[-1]
+    if len(parts) == 1 or not first:
+        return first
+    total = end - start + len(next(iter(last.values())).y)
+
+    def join(name: str, key: str) -> np.ndarray | None:
+        if getattr(first[name], key) is None:
+            return None
+        result = np.full(total, np.nan, np.float32)
+        for position, traces in parts:
+            values = getattr(traces[name], key)
+            result[position - start : position - start + len(values)] = values
+        return result
+
+    return {
+        name: replace(
+            trace,
+            y=join(name, "y"),
+            y_min=join(name, "y_min"),
+            y_max=join(name, "y_max"),
+            clipped_low=any(traces[name].clipped_low for _, traces in parts),
+            clipped_high=any(traces[name].clipped_high for _, traces in parts),
+        )
+        for name, trace in first.items()
+    }
+
+
+def _build_run(
+    record: RawRecord,
+    first: int,
+    last: int,
+    bounds: tuple[int, int],
+    settings: ScopeSettings,
+    plan: AcquisitionPlan,
+    calibration: Calibration,
+    roll: bool,
+) -> dict[str, Trace]:
+    """:func:`build_traces` for samples without a gap; ``bounds`` are the limits of their run."""
     source, n = record.plan, plan.frame_decimation
-    last = first + (last - first) // n * n
     padding = _padding(settings, plan, roll)
-    front = min(padding, first - record.start) // n * n
-    back = min(padding, record.end - last) // n * n
+    front = min(padding, first - bounds[0]) // n * n
+    back = min(padding, bounds[1] - last) // n * n
     dt = 1.0 / source.storage_rate
     traces = {}
     for name in plan.outputs:
@@ -739,7 +971,7 @@ class _Acquisition:
         if single and self.mode is not TriggerMode.FREE:
             self.mode = TriggerMode.SINGLE
         self.rate = plan.storage_rate
-        self.segments = 1 if plan.roll else max(1, settings.acquisition.segments)
+        self.segments = plan.segments
         self.segment = 0
         self.accumulator: _Accumulator | None = None
         if plan.mode in _ACCUMULATING and self.segments == 1 and not plan.roll:
@@ -783,6 +1015,8 @@ class _Acquisition:
             self.search = search if search.available else None
         #: New samples worth waking up for.
         self.quantum = self.search.hop if self.search else max(1, round(0.008 * self.rate))
+        if self.search:
+            self.timeout += self.search.latency / self.rate
         self.key, self.signal_key = _relevant(settings, plan, engine.calibration)
 
     # -- starting point ----------------------------------------------------------------
@@ -876,7 +1110,7 @@ class _Acquisition:
                 if len(later) > 16:  # cannot keep up: go on with the last complete block
                     search.reset(later[-2], later[-2])
                     run_end = later[-1]
-            position = search.position
+            position, reached = search.position, search.reached
             dense = None if self._chained else _DENSE_HITS
             try:
                 hits = search.advance(ring, run_end, final=final, max_hits=dense)
@@ -890,10 +1124,11 @@ class _Acquisition:
                 return False
             seconds = (search.position - position) / self.rate
             complete = dense is None or len(hits) < dense
-            self._accept(hits, seconds, seconds if complete else (hits[-1] - position) / self.rate)
+            searched = seconds if complete else max(0.0, (hits[-1] - position) / self.rate)
+            self._accept(hits, seconds, searched)
             if final and search.position >= run_end:
                 search.reset(run_end, run_end)
-            elif search.position == position:
+            elif (search.position, search.reached) == (position, reached):
                 return False
         return True
 
@@ -908,7 +1143,7 @@ class _Acquisition:
         assert search is not None
         recent = min(ring.capacity // 4, round(0.05 * self.rate) + search.hop + search.tail)
         target = max(search.position, ring.end - recent)
-        self.engine.count_skipped((target - search.position) / self.rate)
+        self.engine.count_skipped((target - search.reached) / self.rate)
         search.reset(target, ring.contiguous_start(target))
 
     def _accept(self, hits: np.ndarray, seconds: float, searched: float) -> None:
@@ -1152,7 +1387,8 @@ class _Acquisition:
             self.last_event = (
                 self.store.time_of(ring.first) + self.before / self.rate - self.plan.screen_seconds
             )
-        return now - self.last_event >= max(self.timeout, at_least)
+        # Nothing can come during the hold-off.
+        return now - max(self.last_event, self.hold_until) >= max(self.timeout, at_least)
 
     # -- roll mode ---------------------------------------------------------------------
 
@@ -1166,17 +1402,21 @@ class _Acquisition:
         step = min(width / _ROLL_STEPS, self.rate)
         if now < self.due or advanced < max(1.0, step) or end == ring.first:
             return
-        start = ring.contiguous_start(end - 1)
-        first = max(start, end - width - planner.MARGIN * plan.frame_decimation)
-        first += (end - first) % plan.frame_decimation
+        first = self.store.start_of(end, width + planner.MARGIN * plan.frame_decimation)
+        if not self.store.gaps_between(first, end):
+            first += (end - first) % plan.frame_decimation
         if first >= end:
             return
-        begin = max(start, first - _padding(self.settings, plan, True))
+        run_start = ring.contiguous_start(first)
+        begin = max(run_start, first - _padding(self.settings, plan, True))
         zero = end - (1.0 - plan.position) * plan.screen_seconds * self.rate
         try:
             data = ring.read_all(begin, end)
         except DataLost:
             return
+        gaps = self.store.gaps_between(begin, end)
+        newest = self.store.time_of(end - 1), self.store.wall_time_of(end - 1)
+        age = (end - 1 - zero) / self.rate
         record = RawRecord(
             data,
             begin,
@@ -1184,9 +1424,10 @@ class _Acquisition:
             zero - self.delay,
             zero,
             False,
-            self.store.time_of(zero),
-            self.store.wall_time_of(zero),
-            self.store.lost_before(start, first, end - first),
+            newest[0] - age,
+            newest[1] - age,
+            bool(gaps) or self.store.lost_before(run_start, first, end - first),
+            gaps=gaps,
         )
         traces = build_traces(record, first, end, self.settings, plan, engine.calibration, roll=True)
         self.roll_end, self.shown = end, record
@@ -1195,7 +1436,7 @@ class _Acquisition:
         self.due = now + max(1.0 / engine.roll_fps, 2.0 * (time.perf_counter() - now))
         engine.set_state(RunState.ROLL)
         engine.check_overload(self, traces)
-        if self.single and end - first >= width:
+        if self.single and end - first + sum(lost for _, lost in gaps) >= width:
             engine.finish()
 
 
@@ -1312,6 +1553,15 @@ def _as_applied(plan: AcquisitionPlan, applied: DeviceConfig | AcquisitionPlan) 
     )
 
 
+def _same_storage(plan: AcquisitionPlan, other: AcquisitionPlan) -> bool:
+    """Can samples taken with ``plan`` be stored behind those taken with ``other``?"""
+    return (
+        plan.device_config == other.device_config
+        and plan.stream_decimation == other.stream_decimation
+        and plan.capacity <= other.capacity
+    )
+
+
 def _adapted(target: AcquisitionPlan, taken: AcquisitionPlan) -> AcquisitionPlan:
     """``target`` as far as it can be carried out on data taken with the plan ``taken``."""
     n = 1
@@ -1350,7 +1600,7 @@ class AcquisitionEngine:
         on_state: Callable[[RunState], None],
         on_error: Callable[[Exception], None],
         *,
-        trigger_finder: TriggerFinder = _find_triggers,
+        trigger_finder: TriggerFinder | None = None,
         math_evaluator: MathEvaluator = evaluate,
         history_bytes: int = 256 * 1024 * 1024,
     ) -> None:
@@ -1755,7 +2005,7 @@ class AcquisitionEngine:
             device.stop()
             return function(device)
         finally:
-            self._open_stream()
+            self._open_stream(resume=True)
 
     def _remove_stream_tap(self, tap: StreamTap) -> None:
         self._stream_taps = tuple(t for t in self._stream_taps if t is not tap)
@@ -1835,7 +2085,11 @@ class AcquisitionEngine:
     def _replan(self) -> None:
         """Derive the plan from the settings.  The caller holds the lock."""
         self._plan = planner.plan(
-            self._settings, self._capabilities(), single=self._single, gain_limit=self._gain_limit
+            self._settings,
+            self._capabilities(),
+            single=self._single,
+            gain_limit=self._gain_limit,
+            history_bytes=self.history.max_bytes,
         )
         self._dirty = True
 
@@ -1881,8 +2135,11 @@ class AcquisitionEngine:
         if (self._state is RunState.ROLL) != plan.roll or not self.running:
             self.set_state(RunState.ROLL if plan.roll else RunState.ARMED)
 
-    def _open_stream(self) -> None:
-        """Configure the device for the present plan and start it."""
+    def _open_stream(self, *, resume: bool = False) -> None:
+        """Configure the device for the present plan and start it.
+
+        With ``resume`` a roll recording goes on after an interruption if nothing has changed.
+        """
         device = self._device
         assert device is not None
         with self._lock:
@@ -1894,11 +2151,16 @@ class AcquisitionEngine:
         try:
             if device.streaming:
                 device.stop()
+            resume = resume and plan.roll and plan.device_config == self._requested
             self._requested = plan.device_config
             applied = device.configure(plan.device_config)
             plan = _as_applied(plan, applied)
-            self._store = _Store(plan)
-            self._enter(settings, plan)
+            if resume and self._store is not None and _same_storage(plan, self._store.plan):
+                self._store.pause()
+                self._dirty = True  # settings and calibration may have changed in the meantime
+            else:
+                self._store = _Store(plan)
+                self._enter(settings, plan)
             device.start(
                 lambda samples, discontinuity: self._receive(generation, samples, discontinuity),
                 lambda error: self._device_failed(generation, error),
@@ -2018,11 +2280,25 @@ class AcquisitionEngine:
                 acquisition.store.time_of(zero),
                 acquisition.store.wall_time_of(zero),
             )
-        elif shown.start < ring.first:
+        elif shown.start < ring.first and not plan.roll:
             return shown  # overwritten since; the copy made for the frame is all there is
-        begin, end = ring.contiguous_start(shown.start), ring.contiguous_from(shown.start)
         limit = max(self.frozen_limit * plan.frame_decimation, shown.end - shown.start)
         limit = min(limit, ring.capacity)
+        if plan.roll:
+            # Everything up to the last sample, with whatever was lost in between.
+            store, last = acquisition.store, ring.end
+            first = store.start_of(last, limit)
+            gaps, age = store.gaps_between(first, last), (last - 1 - shown.zero) / plan.storage_rate
+            return replace(
+                shown,
+                data=ring.read_all(first, last),
+                start=first,
+                stream_time=store.time_of(last - 1) - age,
+                wall_time=store.wall_time_of(last - 1) - age,
+                overrun=shown.overrun or bool(gaps),
+                gaps=gaps,
+            )
+        begin, end = ring.contiguous_start(shown.start), ring.contiguous_from(shown.start)
         spare = max(0, limit - (shown.end - shown.start))
         first = max(begin, shown.start - spare // 2)
         last = min(end, first + limit)
@@ -2044,12 +2320,14 @@ class AcquisitionEngine:
         if record.plan.roll:
             zero = record.end - (1.0 - plan.position) * plan.screen_seconds * rate
             record = replace(record, zero=zero, stream_time=record.stream_time + (zero - record.zero) / rate)
-            start = record.start + (record.end - record.start) % plan.frame_decimation
+            start = record.start
+            if not record.gaps:
+                start += (record.end - record.start) % plan.frame_decimation
             traces = build_traces(record, start, record.end, settings, plan, calibration, roll=True)
         else:
             record = self._relocate(record, settings, plan)
             accumulated = None
-            if plan.mode in _ACCUMULATING and settings.acquisition.segments <= 1:
+            if plan.mode in _ACCUMULATING and plan.segments <= 1:
                 accumulated = self._accumulate_again(record, settings, plan)
             if accumulated and accumulated.count:
                 traces, averages = accumulated.output(settings), accumulated.count
@@ -2080,8 +2358,14 @@ class AcquisitionEngine:
         search.reset(max(begin, record.start), record.start)
         found, end = [np.empty(0)], min(end, record.end)
         while search.position < end:
-            found.append(search.advance(record, end, final=True))
-        return np.concatenate(found)
+            before = search.position, search.reached
+            # What follows ``end`` shows which of the last events are real.
+            found.append(search.advance(record, record.end, final=True))
+            if (search.position, search.reached) == before:
+                log.error("the trigger search does not advance at sample %d", search.position)
+                break
+        hits = np.concatenate(found)
+        return hits[hits < end]
 
     def _mean_volts(self, record: RawRecord) -> dict[str, float]:
         """Mean of every channel over the whole record, from at most a million samples."""

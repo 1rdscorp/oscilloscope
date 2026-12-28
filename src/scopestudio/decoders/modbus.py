@@ -231,7 +231,11 @@ class ModbusDecoder(Decoder):
             if len(chars) == 0:
                 continue
             frames = self._split(chars, opt["gap"])
-            good = sum(len(f) >= 4 and crc16(f.value.tolist()) == 0 for f in frames)
+            # Without parity the values are right too, but a parity bit of 0 looks like a framing error.
+            good = sum(
+                len(f) >= 4 and not (f.frame_error | f.parity_error).any() and crc16(f.value.tolist()) == 0
+                for f in frames
+            )
             score = good, -float(np.mean(chars.frame_error | chars.parity_error))
             if score > best_score:
                 best, best_score = fmt, score

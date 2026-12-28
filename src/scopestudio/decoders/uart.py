@@ -147,7 +147,7 @@ def decode_chars(
     Every character is timed from its own start edge and sampled in the bit centres.  If the
     record begins inside a character (no idle time before the first edge) and ``align`` is
     set, the start edge is chosen that leads to the fewest errors.  Characters cut off by the
-    end of the record are dropped.
+    end of the record are dropped, and so is a low phase that may still become a break.
     """
     fmt = fmt or UartFormat()
     if not (math.isfinite(bit_time) and bit_time > 0):
@@ -156,7 +156,8 @@ def decode_chars(
     falls, rises = pulses(signal, False)
     keep = rises - falls >= 0.5 * bit_time  # anything shorter is not a start bit
     falls, rises = falls[keep], rises[keep]
-    complete = falls + (fmt.payload + 0.5) * bit_time < signal.t_stop
+    seen = (signal.t_stop - falls) / bit_time
+    complete = seen > np.where(rises > signal.t_stop, fmt.payload + 1.5, fmt.payload + 0.5)
     falls, rises = falls[complete], rises[complete]
     if falls.size == 0:
         return Chars(bit_time, fmt)
@@ -182,31 +183,61 @@ def _is_standard(rate: float) -> bool:
     return any(math.isclose(rate, s) for s in STANDARD_BAUD_RATES)
 
 
+def _uncertainty(signal: LogicSignal, unit: float) -> float:
+    """Relative error that the bit time ``unit`` may have, at most 0.2.
+
+    A row of pulses is measured to one sample as a whole, so the longest one counts.  But the number
+    of bits in a pulse is only known if the error does not add up to half a bit.
+    """
+    bits = np.rint(np.diff(signal.edges[:65536]) / unit)
+    error = 0.2
+    for _ in range(8):
+        known = (bits >= 1) & (bits < 9.5) & (bits * error < 0.5)
+        row = np.cumsum(~known)
+        longest = float(np.bincount(row, np.where(known, bits, 0)).max()) if row.size else 0.0
+        smaller = 1.05 * signal.dt / (max(longest, 1.0) * unit)
+        if smaller >= error:
+            break
+        error = smaller
+    return error
+
+
 def detect_baud(signal: LogicSignal, fmt: UartFormat | None = None) -> float:
     """Baud rate of an idle-high UART line, NaN if it cannot be measured.
 
-    Pulse widths alone are ambiguous when no pulse is one bit long (``0xF0`` repeated), so
-    multiples of the measured rate are tried too if the rate itself is unusual.
+    The pulse widths give the rate only roughly if there are few of them and few samples per bit, so
+    the standard rates in reach are compared by the characters they give.  They are also ambiguous when
+    no pulse is one bit long (``0xF0`` repeated): multiples of the measured rate are taken into account
+    too, but only those at which the record makes sense.
     """
     unit = unit_interval(signal)
     if not unit > 0:
         return math.nan
     fmt = fmt or UartFormat()
     measured = snap_rate(1 / unit)
-    candidates = [measured]
-    if not _is_standard(measured):
-        candidates += [r for k in range(2, 10) if _is_standard(r := snap_rate(k / unit))]
-    if len(candidates) == 1:
+    if _is_standard(measured):
+        return measured
+    spread = max(_uncertainty(signal, unit), 0.02)
+    near = [r for r in STANDARD_BAUD_RATES if abs(r * unit - 1) <= spread]
+    near.sort(key=lambda r: abs(r * unit - 1))
+    multiples = [r for k in range(2, 10) if _is_standard(r := snap_rate(k / unit))]
+    if not near and not multiples:
         return measured
     sample = crop(signal, signal.t_start, float(signal.edges[0]) + 2000 * unit)
 
-    def rank(rate: float) -> tuple[float, bool]:
+    def bad(rate: float) -> float:
+        """Share of the characters that are errors or breaks, in steps of a tenth."""
         chars = decode_chars(sample, 1 / rate, fmt)
         errors = chars.frame_error | chars.parity_error | chars.is_break
-        share = float(np.mean(errors)) if len(chars) else 1.0
-        return round(share, 1), not _is_standard(rate)
+        return round(float(np.mean(errors)), 1) if len(chars) else 1.0
 
-    return min(candidates, key=rank)
+    best = min([*near, measured], key=bad)
+    accepted = bad(best)
+    if multiples and not (near and accepted <= 0.1):
+        other = min(multiples, key=bad)
+        if bad(other) <= min(accepted, 0.1):
+            return other
+    return float(best)
 
 
 def bit_annotations(chars: Chars, mode: str, suffix: str = "") -> list[Annotation]:

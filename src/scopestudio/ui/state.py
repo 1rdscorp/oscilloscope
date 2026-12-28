@@ -20,6 +20,7 @@ from collections.abc import Callable
 from functools import partial
 from typing import Any
 
+import shiboken6
 from PySide6.QtCore import QObject, QSettings, Signal, Slot
 from PySide6.QtWidgets import QAbstractButton, QLineEdit, QSpinBox, QWidget
 
@@ -164,6 +165,21 @@ class AppState(QObject):
             raise TypeError(f"cannot bind {type(widget).__name__}")
         return widget
 
+    # -- preferences -------------------------------------------------------------------
+
+    def preference(self, key: str, default: Any) -> Any:
+        """Stored choice of the user that is not a setting of the instrument, in the type of ``default``.
+
+        A damaged or missing entry gives ``default``.
+        """
+        value = self.preferences.value(key, default)
+        if isinstance(default, bool):
+            return value if isinstance(value, bool) else str(value).lower() == "true"
+        try:
+            return type(default)(value)
+        except (TypeError, ValueError):
+            return default
+
     # -- background work ---------------------------------------------------------------
 
     def run_in_background(
@@ -171,17 +187,29 @@ class AppState(QObject):
         work: Callable[[], Any],
         done: Callable[[Any], None],
         failed: Callable[[Exception], None] | None = None,
+        *,
+        owner: QObject | None = None,
     ) -> None:
-        """Run ``work`` on a thread and deliver its result on the GUI thread."""
+        """Run ``work`` on a thread and deliver its result on the GUI thread.
+
+        Without ``failed`` an exception goes to :attr:`error`.  Nothing is delivered if ``owner``, usually the
+        widget that asked, has been deleted by then.
+        """
+
+        def deliver(callback: Callable[[Any], None], outcome: Any) -> None:
+            if owner is None or shiboken6.isValid(owner):
+                callback(outcome)
 
         def body() -> None:
             try:
-                outcome = work()
+                answer = (partial(deliver, done), work())
             except Exception as error:
                 log.debug("background job failed", exc_info=True)
-                self._incoming.emit("job", (failed or self.error.emit, error))
-            else:
-                self._incoming.emit("job", (done, outcome))
+                answer = (partial(deliver, failed or self.error.emit), error)
+            try:
+                self._incoming.emit("job", answer)
+            except RuntimeError:  # the program ended in the meantime
+                log.debug("nobody is waiting for the background job any more")
 
         threading.Thread(target=body, daemon=True, name="job").start()
 

@@ -71,9 +71,17 @@ def matches(annotation: Annotation, serial: SerialTriggerSettings) -> bool:
 
 
 def serial_search(
-    signals: Mapping[str, ConditionedSignal | None], dt: float, s: TriggerSettings
+    signals: Mapping[str, ConditionedSignal | None],
+    dt: float,
+    s: TriggerSettings,
+    *,
+    lsb: Mapping[str, float] | None = None,
 ) -> Callable[[int], np.ndarray] | None:
-    """Prepare a serial trigger search; see ``_Evaluate`` in :mod:`.engine`."""
+    """Prepare a serial trigger search; see ``_Evaluate`` in :mod:`.engine`.
+
+    ``lsb`` is the size of an ADC step per channel, in channel units.  With it the decoder tells a
+    small signal from the noise of an idle line in the same way as for the annotations on screen.
+    """
     settings = _decoder_settings(s, signals)
     if settings is None:
         return None
@@ -83,7 +91,7 @@ def serial_search(
         # Decoding only the first part would be faster, but automatic bit rates and
         # thresholds need all the data, and a frame cut in half looks like an error.
         if not found:
-            found.append(_decode(signals, dt, settings, s.serial))
+            found.append(_decode(signals, dt, settings, s.serial, lsb or {}))
         return found[0]
 
     return evaluate
@@ -94,11 +102,12 @@ def _decode(
     dt: float,
     settings: DecoderSettings,
     serial: SerialTriggerSettings,
+    lsb: Mapping[str, float],
 ) -> np.ndarray:
     from ..decoders import run_decoder
 
     traces = {
-        key: Trace(key, signal.read(0, signal.size), dt)
+        key: Trace(key, signal.read(0, signal.size), dt, lsb=lsb.get(key, 0.0))
         for key, signal in signals.items()
         if signal is not None and key in settings.sources.values()
     }

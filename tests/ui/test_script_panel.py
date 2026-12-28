@@ -12,6 +12,7 @@ from scopestudio.automation.script import EXAMPLES
 from scopestudio.core import types as T
 from scopestudio.ui import theme
 from scopestudio.ui.docks.script import OutputView, ScriptPanel
+from timing import budget
 
 CTRL = Qt.KeyboardModifier.ControlModifier
 SHIFT = Qt.KeyboardModifier.ShiftModifier
@@ -150,7 +151,7 @@ def test_stop_button_ends_a_flood(panel, qtbot):
         QApplication.processEvents()
         longest = max(longest, time.perf_counter() - before)
         time.sleep(0.002)
-    assert longest < 0.25
+    assert longest < budget(0.25)
     assert panel.output._size <= OutputView.WAITING + 1000
     qtbot.mouseClick(panel.stop_button, Qt.MouseButton.LeftButton)
     qtbot.waitUntil(lambda: not panel.running, timeout=5000)

@@ -431,9 +431,14 @@ def test_a_loan_covers_only_what_the_tool_changes(demo_window):
         loan.change({"trigger.mode": "free"})
 
 
-def test_a_loan_outlives_a_look_at_a_file(demo_window):
+@pytest.mark.parametrize("delay", [0.0, 0.3])
+def test_a_loan_outlives_a_look_at_a_file(demo_window, qtbot, delay):
+    """Also if the news that the scope runs comes after the tool has given the settings back."""
     window, state = demo_window, demo_window.state
     keeper, before = window.keeper, T.to_dict(state.settings)
+    if delay:
+        observers = state.instrument._subscribers["state"]
+        observers.insert(observers.index(keeper._state_changed), lambda _: time.sleep(delay))
     with borrow_settings(state) as loan:
         loan.change({"timebase.seconds_per_div": 0.05, "trigger.mode": "free"})
         with keeper.looking_at_file():
@@ -442,7 +447,8 @@ def test_a_loan_outlives_a_look_at_a_file(demo_window):
         state.instrument.run()  # the tool takes its next record
         loan.change({"timebase.seconds_per_div": 0.02, "trigger.mode": "free"})
         assert T.to_dict(keeper.own.settings) == before
-    assert T.to_dict(state.settings) == before
+    qtbot.waitUntil(lambda: T.to_dict(state.settings) == before, timeout=3000)
+    assert not keeper.file
 
 
 def test_midi_does_not_confuse_the_tools(state, qtbot, scenario):

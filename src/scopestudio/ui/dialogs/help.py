@@ -29,6 +29,7 @@ from PySide6.QtGui import (
     QPen,
     QResizeEvent,
     QShortcut,
+    QShowEvent,
     QTextBlock,
     QTextBlockFormat,
     QTextCursor,
@@ -374,7 +375,12 @@ def show_markdown(browser: QTextBrowser, text: str) -> list[tuple[int, str, int]
     browser.setMarkdown(re.sub(r"<!--.*?-->\s*", "", text, flags=re.DOTALL))
     document = browser.document()
     document.setDocumentMargin(12)
-    _style_document(document, theme.current())
+    edit = QTextCursor(document)
+    edit.beginEditBlock()  # else a visible document is laid out again after each of thousands of changes
+    try:
+        _style_document(document, theme.current())
+    finally:
+        edit.endEditBlock()
     headings = []
     block = document.begin()
     while block.isValid():
@@ -546,7 +552,8 @@ class HelpWindow(QDialog):
         QShortcut(QKeySequence.StandardKey.Find, self, self._focus_search)
         QShortcut(QKeySequence(Qt.Key.Key_F3), self, lambda: self.find_next(1))
         QShortcut(QKeySequence("Shift+F3"), self, lambda: self.find_next(-1))
-        theme.notifier.changed.connect(self._render)
+        self._outdated = False
+        theme.notifier.changed.connect(self._theme_changed)
         self._render()
         screen = QGuiApplication.primaryScreen().availableGeometry()
         self.resize(
@@ -610,7 +617,18 @@ class HelpWindow(QDialog):
 
     # -- content -----------------------------------------------------------------------
 
-    def _render(self, *_: object) -> None:
+    def _theme_changed(self, *_: object) -> None:
+        self._outdated = True
+        if self.isVisible():
+            self._render()
+
+    def showEvent(self, event: QShowEvent) -> None:
+        if self._outdated:
+            self._render()
+        super().showEvent(event)
+
+    def _render(self) -> None:
+        self._outdated = False
         text = _NO_MANUAL
         if self._path is not None:
             try:

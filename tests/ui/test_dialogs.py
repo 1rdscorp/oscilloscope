@@ -341,6 +341,26 @@ def test_manual_keeps_its_place_when_the_window_changes(state, show, manual):
     assert browser.verticalScrollBar().value() == 0
 
 
+def test_new_colours_for_the_manual_take_no_time(state, show, qapp):
+    """The whole manual was laid out again after each of thousands of changes, for more than 5 s."""
+    window = show(HelpWindow(state))
+    window.open_at("trigger")
+    QApplication.processEvents()
+    try:
+        begin = time.perf_counter()
+        theme.apply(qapp, "light")
+        QApplication.processEvents()
+        assert time.perf_counter() - begin < budget(1.5)
+        assert window.browser.document().characterCount() > 50_000 and not window._outdated
+        window.close()
+        theme.apply(qapp, "dark")
+        assert window._outdated  # work for the time when somebody wants to see it
+        window.show()
+        assert not window._outdated
+    finally:
+        theme.apply(qapp, "dark")
+
+
 def test_help_without_manual_and_window_reuse(state, qtbot, show, monkeypatch):
     monkeypatch.setattr(help_module, "find_document", lambda name: None)
     window = show_help(state)

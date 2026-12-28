@@ -128,6 +128,48 @@ def test_auto_mode_waits_for_the_whole_average(scope, mode, count):
         assert frame.triggered and frame.averages == count
 
 
+def test_impatience_never_cuts_an_average_short(scope, instrument):
+    """The request for a record without a trigger can come when the first records are in already."""
+    scope.set({"trigger.mode": "auto", "acquisition.mode": "average", "acquisition.average_count": 32})
+    ending = threading.Event()
+
+    def impatient():
+        while not ending.wait(0.001):
+            instrument.engine.force_if_quiet()
+
+    thread = threading.Thread(target=impatient)
+    thread.start()
+    try:
+        for volts in (2.0, 1.0, 2.0, 1.0):  # each changes the input range, and the sampling begins anew
+            scope.set("ch1.volts_per_div", volts)
+            frame = scope.capture(20)
+            assert frame.triggered and frame.averages == 32
+        scope.set({"trigger.level": 3, "acquisition.mode": "sample"})
+        assert not scope.capture(10).triggered  # there is no trigger at all
+    finally:
+        ending.set()
+        thread.join()
+
+
+def test_a_new_record_is_not_averaged_again(scope, instrument, monkeypatch):
+    """The work that a change of settings has caused belongs to the record before."""
+    scope.set({"trigger.mode": "auto", "acquisition.mode": "average", "acquisition.average_count": 4})
+    scope.capture()
+    real = instrument.engine.reprocess
+
+    def slow():
+        time.sleep(0.3)  # the new record comes meanwhile, and so does the second change
+        return real()
+
+    monkeypatch.setattr(instrument.engine, "reprocess", slow)
+    for mode in ("normal", "auto"):
+        scope.set("trigger.mode", mode)
+        time.sleep(0.05)
+        scope.set("ch1.position_div", 0.5 if mode == "auto" else 1.0)
+        scope.set("trigger.level", 0.1 if mode == "auto" else 0.2)
+        assert scope.capture(20).averages == 4
+
+
 def test_auto_mode_takes_all_segments(scope):
     scope.set({"trigger.mode": "auto", "acquisition.segments": 40, "trigger.holdoff_s": 0.01})
     frame = scope.capture(20)  # 0.4 s, four times as long as the scope waits for the first trigger

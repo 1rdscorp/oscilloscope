@@ -600,12 +600,12 @@ class Completion:
     ) -> AnalysisResult:
         """The record of the acquisition that :meth:`single` has started, when it is complete.
 
-        ``automatic``: force one after the usual time if there is no trigger.
+        ``automatic``: take one without a trigger after the usual time if there is none.
         """
         instrument, before = self._instrument, self._before
         assert before is not None
         begin = quiet_since = time.monotonic()
-        ended_at, triggers = math.inf, -1
+        ended_at, triggers, asked = math.inf, -1, -math.inf
         plan = instrument.engine.plan
         patience = instrument.settings.trigger.auto_timeout_s + plan.duration + max(0.0, plan.delay_s)
         while True:
@@ -630,8 +630,9 @@ class Completion:
                 if statistics.triggers != triggers:  # its record may not be complete yet
                     triggers, quiet_since = statistics.triggers, now
                 nothing = not statistics.averages and not statistics.segment
-                if nothing and now - quiet_since >= patience + statistics.backlog_s:
-                    self.force()
+                if nothing and now - quiet_since >= patience + statistics.backlog_s and now - asked >= 0.05:
+                    asked = now
+                    instrument.engine.force_if_quiet()  # which knows whether a trigger has come meanwhile
             self._pause()
 
     def _ended(self) -> Exception:

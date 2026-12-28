@@ -1001,6 +1001,7 @@ class _Acquisition:
         self.pending: deque[float] = deque()  # accepted triggers whose record is not complete
         self.candidate: float | None = None  # complete record waiting for its turn on the screen
         self.force = False
+        self.force_if_quiet = False  # the same, unless there has been a trigger
         self.shown: RawRecord | None = None  # what the last frame was made of
         self.held: tuple[Frame, RawRecord] | None = None  # that frame, if the consumer did not get it
         self.hold_until = -math.inf  # stream time
@@ -1072,7 +1073,13 @@ class _Acquisition:
         more = self._find() if self.search else False
         self._collect(now)
         if self.engine.acquisition is self:
+            forced = self.force
+            if self.force_if_quiet and not more:
+                self.force_if_quiet = False
+                collected = self.segment or (self.accumulator and self.accumulator.count)
+                self.force = forced or (not collected and self._timed_out())
             self._free_run(now)
+            self.force = self.force and forced  # else a trigger that comes now would end an average at once
         return more
 
     @property
@@ -1803,6 +1810,19 @@ class AcquisitionEngine:
         if not self.running:
             self._begin(single=True)
         self._post(self._force, wait=None)
+
+    def force_if_quiet(self) -> None:
+        """Take a record without a trigger if none has come for the time of the trigger mode AUTO.
+
+        Decided by the clock of the samples, when all of them have been searched: the first ones can come
+        late.  What an average has collected is never cut short.  Without effect if stopped.
+        """
+
+        def ask() -> None:
+            if self.acquisition is not None:
+                self.acquisition.force_if_quiet = True
+
+        self._post(ask, wait=None)
 
     def clear(self) -> None:
         """Start averaging, envelope and equivalent-time sampling again and empty the history."""

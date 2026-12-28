@@ -994,6 +994,9 @@ class Instrument:
         """A frame from the engine.  It reports frames and states in order, on one thread."""
         if self._shown is not None:
             return  # the last record of the acquisition that show_frame() has ended
+        with self._wake:
+            if self._again and frame.settings == self._settings:
+                self._again = _Again.NOTHING  # what was asked for until now is about the record before
         self._newest = frame.seq, self._post(_Source(frame, frame.settings, own=True))
 
     def _on_state(self, state: T.RunState) -> None:

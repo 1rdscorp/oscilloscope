@@ -377,8 +377,12 @@ def choose_settings(settings: ScopeSettings, findings: dict[str, ChannelFinding]
 
 
 def _on_screen(item: ChannelSettings, volts: float) -> float:
-    """Channel units that belong to ``volts`` at the BNC."""
-    return (0.0 if item.coupling is Coupling.AC else volts) * item.scale + item.unit_offset
+    """What the trace shows for ``volts`` at the BNC, in channel units."""
+    return _corrected(item, volts) * item.scale + item.unit_offset
+
+
+def _corrected(item: ChannelSettings, volts: float) -> float:
+    return 0.0 if item.coupling is Coupling.AC else volts + item.user_offset_v
 
 
 def _fit_vertical(item: ChannelSettings, finding: ChannelFinding, centre: float, half: float) -> None:
@@ -386,7 +390,7 @@ def _fit_vertical(item: ChannelSettings, finding: ChannelFinding, centre: float,
     if not finding.active:
         item.volts_per_div, item.position_div = 1.0, centre
         return
-    offset = 0.0 if item.coupling is Coupling.AC else finding.middle
+    offset = _corrected(item, finding.middle)
     if finding.kind == "dc":
         # The zero line stays in the middle, so that the distance of the trace can be seen.
         needed = abs(offset) / (0.75 * half)

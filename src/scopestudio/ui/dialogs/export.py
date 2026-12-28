@@ -40,7 +40,7 @@ from scopestudio.io.exporters import EXPORTERS, ExportCancelled, ExportOptions, 
 from scopestudio.io.paths import FileError
 from scopestudio.ui import theme
 from scopestudio.ui.dialogs.help import Dialog, Notice, label, scrolled
-from scopestudio.ui.docks.common import screen_window
+from scopestudio.ui.docks.common import shown_window
 from scopestudio.ui.files import folder, open_path, remember_folder, size_text, timestamp
 from scopestudio.ui.state import AppState
 from scopestudio.ui.widgets import (
@@ -196,13 +196,19 @@ def record_range(frame: Frame) -> tuple[float, float]:
     return min(t.t0 for t in traces), max(t.t0 + (len(t.y) - 1) * t.dt for t in traces)
 
 
-def screen_range(frame: Frame, settings: ScopeSettings) -> tuple[float, float]:
-    """The ten divisions of the screen."""
-    start, stop = screen_window(settings)
-    if frame.roll:
-        end = record_range(frame)[1]
-        return end - (stop - start), end
-    return start, stop
+def shown_result(state: AppState) -> AnalysisResult | None:
+    """The newest result, with the part of the record that is looked at now.
+
+    Moving the screen, the zoom window or a cursor along a stopped record does not make a new result.
+    """
+    result = state.latest
+    if result is None:
+        return None
+    settings, now = result.settings.copy(), state.settings
+    settings.cursors = now.cursors
+    for name in ("view_offset_s", "zoom_enabled", "zoom_center", "zoom_seconds_per_div"):
+        setattr(settings.timebase, name, getattr(now.timebase, name))
+    return replace(result, settings=settings)
 
 
 class RangePicker(QWidget):
@@ -234,7 +240,7 @@ class RangePicker(QWidget):
 
     def set_result(self, result: AnalysisResult) -> None:
         settings, frame = result.settings, result.frame
-        self._ranges = {"record": record_range(frame), "screen": screen_range(frame, settings)}
+        self._ranges = {"record": record_range(frame), "screen": shown_window(settings)}
         items = [("record", "Whole record"), ("screen", "Screen")]
         if settings.timebase.zoom_enabled:
             half = settings.timebase.zoom_seconds_per_div * H_DIVS / 2
@@ -275,7 +281,7 @@ class RangePicker(QWidget):
 
 
 def decoded_groups(result: AnalysisResult) -> dict[str, list[Annotation]]:
-    """Decoded data by the name of the decoder; equal names are numbered."""
+    """Decoded data of the whole record by the name of the decoder; equal names are numbered."""
     groups: dict[str, list[Annotation]] = {}
     for number, (decoder, items) in enumerate(
         zip(result.settings.decoders, result.annotations, strict=False), 1
@@ -584,7 +590,8 @@ class WaveformPage(ExportPage):
             options.notes = self.notes.text().strip()
         if "results" in shown and self.results.isChecked():
             options.measurements = exporters.measurement_rows(result.measurements, result.frame)
-            options.annotations = [a for items in result.annotations for a in items]
+            decoded = [a for items in result.annotations for a in items]
+            options.annotations = exporters.annotations_between(decoded, start, stop)  # also in the preview
         return options
 
     def job(self) -> Job:
@@ -753,7 +760,7 @@ class SpectrumPage(TablePage):
 
     def problem(self) -> str:
         if self.result is None or not self.result.spectra:
-            return "The spectrum is switched off. Switch it on in the Spectrum window (F2)."
+            return "There is no spectrum. Close this window and bring the Spectrum panel to the front first (F2)."
         return ""
 
     def describe(self) -> str:
@@ -945,7 +952,7 @@ class ExportDialog(Dialog):
     ) -> None:
         super().__init__(state, "Export", (700, 620), parent)
         self.setModal(True)  # the data shown must stay those of the screen behind
-        self.result = state.latest
+        self.result = shown_result(state)
         self._task: _Task | None = None
         self._preview_number = 0
         self._last_path: Path | None = None

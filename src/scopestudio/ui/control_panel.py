@@ -35,7 +35,6 @@ from PySide6.QtWidgets import (
 from scopestudio.acquisition.planner import DEFAULT_CAPABILITIES, available_rates
 from scopestudio.core.types import (
     CHANNELS,
-    H_DIVS,
     PROBE_FACTORS,
     SECONDS_PER_DIV,
     V_DIVS,
@@ -56,12 +55,14 @@ from scopestudio.dsp.filters import DESIGNS
 from scopestudio.dsp.persistence import PALETTES
 from scopestudio.trigger.engine import level_50_percent
 from scopestudio.ui import icons, theme
+from scopestudio.ui.cursors import standard_times
 from scopestudio.ui.docks.common import (
     OptionEditor,
     TraceCombo,
     option_editor,
 )
 from scopestudio.ui.info_strip import MODE_NAMES
+from scopestudio.ui.scope_items import shown_keys
 from scopestudio.ui.state import AppState
 from scopestudio.ui.widgets import (
     ColorButton,
@@ -1339,9 +1340,9 @@ class CursorSection(ControlSection):
         for prefix in ("cursors", "ch1", "ch2", "math", "references"):
             state.watch(prefix, self._refresh, now=prefix == "cursors")
 
-    def _units(self) -> tuple[str, float, float]:
-        """Unit, units per division and position of the chosen trace."""
-        s, key = self.state.settings, self.state.settings.cursors.source
+    def _units(self, key: str) -> tuple[str, float, float]:
+        """Unit, units per division and position of a trace."""
+        s = self.state.settings
         latest = self.state.latest
         trace = latest.frame.traces.get(key) if latest is not None else None
         if key in CHANNELS:
@@ -1356,14 +1357,16 @@ class CursorSection(ControlSection):
         )
 
     def recall(self) -> None:
-        """Place the cursors where they can be seen."""
+        """Place the cursors where they can be seen; levels need a trace that is on the screen."""
         s = self.state.settings
-        span = s.timebase.seconds_per_div * H_DIVS
-        _, scale, position = self._units()
+        source, shown = s.cursors.source, shown_keys(s, self.state.instrument.references)
+        if shown and source not in shown:
+            source = shown[0]
+        _, scale, position = self._units(source)
         self.state.set_many(
-            {
-                "cursors.t1": span * (0.25 - s.trigger.position),
-                "cursors.t2": span * (0.75 - s.trigger.position),
+            standard_times(s)
+            | {
+                "cursors.source": source,
                 "cursors.y1": scale * (V_DIVS / 4 - position),
                 "cursors.y2": scale * (-V_DIVS / 4 - position),
             }
@@ -1372,7 +1375,7 @@ class CursorSection(ControlSection):
     def _refresh(self) -> None:
         s = self.state.settings
         c = s.cursors
-        unit = self._units()[0]
+        unit = self._units(c.source)[0]
         times = c.mode in ("time", "both", "track")
         levels = c.mode in ("voltage", "both")
         for name, field in self.fields.items():

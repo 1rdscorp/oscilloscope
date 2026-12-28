@@ -94,6 +94,11 @@ def check_imports() -> str:
     names += ["scipy.signal", "scipy.fft", "scipy.ndimage", "usb1", "reportlab.pdfgen.canvas"]
     for name in names:
         importlib.import_module(name)
+    if getattr(sys, "frozen", False):
+        from scopestudio.ui.dialogs.about import UNKNOWN, component_versions
+
+        nameless = [k for k, version in component_versions().items() if version in (UNKNOWN, "missing")]
+        expect(not nameless or nameless == ["sounddevice"], f"no version of {', '.join(nameless)}")
     try:
         importlib.import_module("sounddevice")
     except Exception as error:

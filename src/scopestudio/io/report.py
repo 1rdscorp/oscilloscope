@@ -57,7 +57,7 @@ from ..core.types import (
 from ..core.units import format_compact, format_si, si_exponent, si_prefix
 from ..decoders.base import Annotation
 from ..dsp.interpolation import decimate_window, sinc_resample
-from .exporters import MeasurementRow, describe_frame, describe_settings
+from .exporters import MeasurementRow, annotations_between, describe_frame, describe_settings
 from .paths import FileError, atomic_path
 
 if TYPE_CHECKING:
@@ -356,15 +356,19 @@ class _Story:
         self, data: ReportData, traces: dict[str, Trace], settings: ScopeSettings | None
     ) -> list[Flowable]:
         story: list[Flowable] = self._title_block(data, traces)
-        decoded = {name: [a for a in group if a.row != "bits"] for name, group in data.annotations.items()}
+        # The table belongs to the picture: a stopped record may hold thousands of messages before the screen.
+        window = _time_window(traces, settings, data.time_range)
+        decoded = {
+            name: [a for a in annotations_between(group, *window) if a.row != "bits"]
+            for name, group in data.annotations.items()
+        }
         annotations = [a for group in decoded.values() for a in group]
         story.append(
             _WaveformPlot(
                 self.width,
                 traces,
                 settings,
-                data.time_range,
-                data.frame.roll,
+                window,
                 data.frame.triggered,
                 annotations,
             )
@@ -516,7 +520,10 @@ class _Story:
             header, widths, numbers = ["Decoder", *header], [1.8, *widths], {1, 2, 5}
         story = self._section("Decoded data", self._grid(header, rows, widths, numbers))
         if total > len(rows):
-            note = f"{total - len(rows)} further items are not listed; export the decoded data as CSV for all of them."
+            note = (
+                f"{total - len(rows):,} further items of this time range are not listed; "
+                "export the decoded data as CSV for all of them."
+            )
             story += [Spacer(0, 4), Paragraph(note, self.name)]
         return story
 
@@ -698,7 +705,6 @@ def _time_window(
     traces: Mapping[str, Trace],
     settings: ScopeSettings | None,
     requested: tuple[float, float] | None,
-    roll: bool,
 ) -> tuple[float, float]:
     """The requested range, else that of the screen, else the whole record."""
     if requested is not None and requested[1] > requested[0]:
@@ -707,7 +713,7 @@ def _time_window(
     stop = max(t.t0 + max(len(t.y) - 1, 1) * t.dt for t in traces.values())
     if settings is not None:
         span = settings.timebase.seconds_per_div * H_DIVS
-        begin = stop - span if roll else -span * settings.trigger.position
+        begin = settings.timebase.view_offset_s - span * settings.trigger.position
         # A frame from a file may have nothing to do with the settings.
         if min(stop, begin + span) - max(start, begin) > 0.5 * span:
             return begin, begin + span
@@ -729,18 +735,15 @@ class _WaveformPlot(_Plot):
         width: float,
         traces: dict[str, Trace],
         settings: ScopeSettings | None,
-        time_range: tuple[float, float] | None,
-        roll: bool,
+        window: tuple[float, float],
         triggered: bool,
         annotations: Sequence[Annotation],
     ) -> None:
         super().__init__(width, 0.56 * width)
         self.traces, self.settings, self.triggered = traces, settings, triggered
-        self.window = _time_window(traces, settings, time_range, roll)
+        self.window = window
         self.scales = {key: _vertical_scale(key, trace, settings) for key, trace in traces.items()}
-        self.annotations = [
-            a for a in annotations if a.t_stop > self.window[0] and a.t_start < self.window[1]
-        ]
+        self.annotations = annotations
         if self.annotations:
             self.height += self.LANE
             self.bottom += self.LANE

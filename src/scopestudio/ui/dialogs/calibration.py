@@ -904,7 +904,7 @@ class CalibrationWizard(Dialog):
         self._cancel: Callable[[], None] | None = None
         self._closing = False
         self._was_running: bool | None = None
-        self._demo_signals: dict[str, Any] = {}
+        self._demo_signals: Any = None  # to restore
         self.notice = Notice()
         self.steps = QListWidget()
         self.steps.setAccessibleName("Steps")
@@ -1028,21 +1028,15 @@ class CalibrationWizard(Dialog):
         if volts is None:
             self._restore_signals()
             return
-        if not self._demo_signals:
-            self._demo_signals = {c: device.signal(c) for c in CHANNELS}
+        if self._demo_signals is None:
+            self._demo_signals = device.save_signals()
         for channel in CHANNELS:
             device.set_signal(channel, "dc", voltage=volts)
 
     def _restore_signals(self) -> None:
-        signals, self._demo_signals = self._demo_signals, {}
-        device = self.device
-        if device is None or not self.is_demo:
-            return
-        for channel, signal in signals.items():
-            if signal.pair:
-                device.set_pair(signal.key, **signal.params)
-                return
-            device.set_signal(channel, signal.key, **signal.params)
+        signals, self._demo_signals = self._demo_signals, None
+        if signals is not None and self.is_demo:
+            self.device.restore_signals(signals)
 
     # -- window ------------------------------------------------------------------------
 
@@ -1062,9 +1056,14 @@ class CalibrationWizard(Dialog):
 
     def done(self, result: int) -> None:
         self._restore_signals()
-        if self._was_running:
-            self.state.instrument.run()
-        self._was_running = None
+        was_running, self._was_running = self._was_running, None
+        instrument = self.state.instrument
+        # A scope that was unplugged meanwhile goes on when it is back.
+        if was_running and (instrument.device is not None or instrument.reconnecting):
+            try:
+                instrument.run()
+            except DeviceError as error:
+                self.state.error.emit(error)
         super().done(result)
 
     def closeEvent(self, event: Any) -> None:

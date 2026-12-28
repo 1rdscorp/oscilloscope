@@ -1160,7 +1160,7 @@ def test_failure_is_not_repeated_until_replugged(lonely, make_window, usb, qtbot
     qtbot.waitUntil(lambda: lonely.instrument.device is not None, timeout=3000)
 
 
-def test_released_scope_stays_free_until_replugged(lonely, make_window, usb, qtbot):
+def test_released_scope_stays_free_until_it_is_wanted(lonely, make_window, usb, qtbot):
     window = make_window(lonely)
     usb.found = [BE]
     window.start()
@@ -1172,8 +1172,11 @@ def test_released_scope_stays_free_until_replugged(lonely, make_window, usb, qtb
     qtbot.wait(150)
     assert lonely.instrument.device is None
     usb.found = []
-    qtbot.waitUntil(lambda: _banner(window) == "Nothing here.", timeout=3000)
+    qtbot.wait(100)
     usb.found = [BE]
+    qtbot.wait(200)
+    assert lonely.instrument.device is None and "not in use" in _banner(window)
+    window.banner.buttons()["Connect"].click()
     qtbot.waitUntil(lambda: lonely.instrument.device is not None, timeout=3000)
 
 
@@ -1420,7 +1423,9 @@ def test_whole_program_in_demo_mode(qapp, qtbot, stubs, monkeypatch, clean_loggi
     assert "(demo)" in seen["title"] and seen["theme"] == "light"
     assert "Scope Studio 6022" in (paths.log_dir() / "scopestudio.log").read_text(encoding="utf-8")
     assert (paths.config_dir() / "preferences.ini").exists()
-    assert StateStore().load().settings.decoders
+    # The settings of the demo signal are not those of the user.
+    saved = StateStore().load()
+    assert saved.source == "file" and not saved.settings.decoders
 
 
 def test_failed_start_is_explained(qapp, qtbot, monkeypatch, clean_logging):

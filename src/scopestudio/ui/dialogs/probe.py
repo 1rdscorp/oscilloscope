@@ -28,10 +28,11 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from scopestudio.core.types import AcqMode, ScopeSettings, Trace
+from scopestudio.core.types import AcqMode, Trace
 from scopestudio.dsp.measurements import edges, levels
 from scopestudio.instrument import AnalysisResult
 from scopestudio.ui import theme
+from scopestudio.ui.borrow import Loan, borrow_settings
 from scopestudio.ui.dialogs.export import add_row, make_form
 from scopestudio.ui.dialogs.help import Dialog, Notice, label, scrolled
 from scopestudio.ui.plots import ThemedPlot
@@ -290,15 +291,6 @@ class ShapeSample(QWidget):
 # --------------------------------------------------------------------------------------
 
 
-def _connect_signals(device: Any, signals: dict[str, Any]) -> None:
-    """Give the demo device the signals back that it had before."""
-    for channel, signal in signals.items():
-        if signal.pair:
-            device.set_pair(signal.key, **signal.params)
-            return
-        device.set_signal(channel, signal.key, **signal.params)
-
-
 class ProbeDialog(Dialog):
     """Live assistant for the trimmer of a x10 probe.
 
@@ -311,9 +303,9 @@ class ProbeDialog(Dialog):
     def __init__(self, state: AppState, parent: QWidget | None = None) -> None:
         super().__init__(state, "Probe compensation", (820, 620), parent)
         self.setModal(True)  # changes made elsewhere would be lost when the settings are restored
-        self._before: ScopeSettings | None = None  # settings to restore
+        self._loan: Loan | None = None  # of the settings, while the window is open
         self._was_running = False
-        self._demo_signals: dict[str, Any] = {}
+        self._demo_signals: Any = None  # to restore
         self._mean: np.ndarray | None = None
         self._errors: deque[tuple[float, float]] = deque()
         self.channel = "CH1"
@@ -394,7 +386,7 @@ class ProbeDialog(Dialog):
 
     def showEvent(self, event: QShowEvent) -> None:
         super().showEvent(event)
-        if self._before is None:
+        if self._loan is None:
             self._begin()
 
     def _begin(self) -> None:
@@ -412,10 +404,10 @@ class ProbeDialog(Dialog):
             )
             self.channels.setEnabled(False)
             return
-        self._before = self.state.settings.copy()
         self._was_running = instrument.running
+        self._loan = borrow_settings(self.state)
         if demo:
-            self._demo_signals = {c: instrument.device.signal(c) for c in ("CH1", "CH2")}
+            self._demo_signals = instrument.device.save_signals()
         if not instrument.device.capabilities.cal_output:
             self._show_verdict(
                 Verdict(
@@ -432,7 +424,7 @@ class ProbeDialog(Dialog):
         self._mean = None
         self._errors.clear()
         self._restyle(theme.current())
-        demo = bool(self._demo_signals)
+        demo = self._demo_signals is not None
         if demo:
             self._turn_trimmer(self.trimmer.value())
         prefix = channel.lower()
@@ -451,15 +443,15 @@ class ProbeDialog(Dialog):
             "trigger.position": 0.1, "trigger.delay_s": 0.0, "trigger.holdoff_s": 0.0,
             "device.cal_frequency_hz": TEST_FREQUENCY,
         }  # fmt: skip
-        self.state.set_many(changes)
+        self._loan.change(changes)
 
     def _turn_trimmer(self, value: int) -> None:
         device = self.state.instrument.device
-        if self._demo_signals and device is not None:
+        if self._demo_signals is not None and device is not None:
             device.set_signal(self.channel, "probe_comp", frequency=TEST_FREQUENCY, compensation=value / 10)
 
     def _device_changed(self, info: object) -> None:
-        if info is None and self._before is not None:
+        if info is None and self._loan is not None:
             self._show_verdict(
                 Verdict("none", "warn", "The scope was disconnected.", "Plug it in again to go on.")
             )
@@ -470,21 +462,24 @@ class ProbeDialog(Dialog):
             self._restore()
 
     def _restore(self) -> None:
-        before, self._before = self._before, None
-        if before is None:
+        loan, self._loan = self._loan, None
+        if loan is None:
             return
         instrument = self.state.instrument
-        signals, self._demo_signals = self._demo_signals, {}
-        if instrument.device is not None:
-            _connect_signals(instrument.device, signals)
-        if not self._was_running:
-            instrument.stop()
-        instrument.apply_settings(before)
+        signals, self._demo_signals = self._demo_signals, None
+        info = instrument.device_info
+        try:
+            if signals is not None and info is not None and info.is_demo:
+                instrument.device.restore_signals(signals)
+            if not self._was_running:
+                instrument.stop()
+        finally:
+            loan.give_back()
 
     # -- results -----------------------------------------------------------------------
 
     def _show_result(self, result: AnalysisResult) -> None:
-        if self._before is None or not self.isVisible():
+        if self._loan is None or not self.isVisible():
             return
         trace = result.frame.get(self.channel)
         response = step_response(trace) if trace is not None else None

@@ -14,10 +14,11 @@ mouse costs nothing even with sixteen million samples on the screen.
 
 from __future__ import annotations
 
+import copy
 import math
 import re
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from datetime import datetime
 from functools import partial
@@ -83,7 +84,7 @@ from scopestudio.trigger.engine import describe, level_50_percent
 from scopestudio.ui import cursors as C
 from scopestudio.ui import theme
 from scopestudio.ui.annotations import AnnotationLanes, annotation_hint
-from scopestudio.ui.docks.common import screen_window
+from scopestudio.ui.docks.common import shown_window
 from scopestudio.ui.files import ask_save_path, timestamp
 from scopestudio.ui.overview import OverviewStrip
 from scopestudio.ui.scope_items import (
@@ -94,9 +95,12 @@ from scopestudio.ui.scope_items import (
     PhosphorSetup,
     Same,
     ScaleLookup,
+    Shape,
     TraceItem,
     TraceStyle,
     Viewport,
+    chip_box,
+    draw_bar_as_vectors,
     draw_chip,
     draw_graticule,
     draw_input_limits,
@@ -112,7 +116,9 @@ from scopestudio.ui.scope_items import (
     spread,
     tag_text,
     tick_text,
+    tidy,
     trace_items,
+    trace_label,
     trace_position,
 )
 from scopestudio.ui.state import AppState
@@ -123,6 +129,8 @@ NO_LEVEL = (TriggerType.SERIAL, TriggerType.VIDEO)
 CORNERS = ("top-right", "top-left", "bottom-left", "bottom-right")
 GRAB = 6.0  # pixels around a line that catch the mouse
 MAX_STRIP_ROWS = 2
+#: Settings that choose what part of the record is shown; the record itself stays the same.
+VIEW_PATHS = ("timebase.view_offset_s", "timebase.zoom_")
 
 
 # --------------------------------------------------------------------------------------
@@ -209,14 +217,6 @@ def trigger_levels(settings: ScopeSettings) -> list[TriggerLevel]:
             TriggerLevel("level2", "trigger.level2", t.source, t.level2, "T2"),
         ]
     return [TriggerLevel("level", "trigger.level", t.source, t.level, "T")]
-
-
-def tidy(value: float, step: float) -> float:
-    """``value`` on a grid of about ``step``, without digits that nobody chose."""
-    if not step > 0 or not math.isfinite(value):
-        return value
-    grid = 10.0 ** math.floor(math.log10(step) + 1e-9)
-    return float(f"{round(value / grid) * grid:.12g}")
 
 
 class Screen:
@@ -395,11 +395,18 @@ class Screen:
         self, painter: QPainter, canvas: Canvas, scene: Scene, view: Viewport, ratio: float
     ) -> None:
         """Paint the failing part of the trace red and mark its columns at the upper border."""
+        found = self._mask_failures(scene, view, ratio)
+        if found is not None:
+            shape, columns, style = found
+            canvas.trace(painter, shape, QColor(scene.colors.error), style, view)
+            canvas.bar(painter, columns, view.top + 2 * ratio, 4 * ratio, QColor(scene.colors.error), view)
+
+    def _mask_failures(self, scene: Scene, view: Viewport, ratio: float) -> tuple[Shape, np.ndarray, TraceStyle] | None:  # fmt: skip
+        """The failing part of the trace, its pixel columns and how to draw it.  ``view`` is in pixels."""
         columns = failing_columns(scene, view)
         item = scene.item(scene.settings.mask.source)
         if columns is None or item is None:
-            return
-        colors = scene.colors
+            return None
         style = TraceStyle(Interpolation.LINEAR, False, 2.5 * ratio, 1.0, True, ratio)
         shape = shape_trace(item, view, style, self.extremes)
         shape.dots = None
@@ -411,8 +418,7 @@ class Screen:
             x, y = shape.line
             index = np.clip(np.floor(x - view.left), 0, len(columns) - 1).astype(np.int64)
             shape.line = x, np.where(columns[index], y, np.nan)
-        canvas.trace(painter, shape, QColor(colors.error), style, view)
-        canvas.bar(painter, columns, view.top + 2 * ratio, 4 * ratio, QColor(colors.error), view)
+        return shape, columns, style
 
     def _draw_details(self, painter: QPainter, scene: Scene, layout: Layout, *, clipped: bool = True) -> None:  # fmt: skip
         """Text that changes with the record or its place: time axis, decoder lanes, measurements."""
@@ -554,8 +560,13 @@ class Screen:
             found.append(marker)
         return found
 
-    def draw_over(self, painter: QPainter, scene: Scene, layout: Layout, *, held: str = "") -> None:
-        """Markers, cursors and the marks of the zoom range.  ``held`` is what the pointer is on."""
+    def draw_over(
+        self, painter: QPainter, scene: Scene, layout: Layout, *, held: str = "", taken: Iterable[QRectF] = ()
+    ) -> None:
+        """Markers, trace names, cursors and the marks of the zoom range.
+
+        ``held`` is what the pointer is on, ``taken`` are areas that something else will be drawn over.
+        """
         view, colors = layout.view, scene.colors
         if scene.zoom is not None:
             self._draw_zoom_range(painter, scene, view, held)
@@ -567,7 +578,9 @@ class Screen:
             x = view.x(0.0 if held == "position" else -scene.settings.trigger.delay_s)
             painter.drawLine(QPointF(x, view.top), QPointF(x, view.bottom))
         size = self.fonts.width("M4", bold=True) + 8, self.fonts.line + 1
-        for marker in self.markers(scene, layout):
+        markers = self.markers(scene, layout)
+        self._draw_labels(painter, scene, layout, markers, taken)
+        for marker in markers:
             if marker.name == held and held.startswith("zero:"):
                 painter.setPen(QPen(marker.color, 1, Qt.PenStyle.DashLine))
                 painter.drawLine(QPointF(view.left, marker.tip.y()), QPointF(view.right, marker.tip.y()))
@@ -577,6 +590,41 @@ class Screen:
             source = scene.item(scene.settings.cursors.source)
             C.draw_cursors(painter, view, scene.settings.cursors, source, self.fonts, colors,
                            scene.settings.display.interpolation, held)  # fmt: skip
+
+    def _draw_labels(
+        self, painter: QPainter, scene: Scene, layout: Layout, markers: list[Marker], taken: Iterable[QRectF]
+    ) -> None:
+        """The names of the traces beside their zero markers.
+
+        They stand on the zero line, so that they do not cover a signal that rests there.
+        """
+        view, fonts, screen = layout.view, self.fonts, faded(scene.colors.screen, 0.7)
+        cursors = scene.settings.cursors
+        taken = [*taken]
+        if scene.corner.endswith("left"):
+            taken.append(self.readout_box(scene, layout))
+        for name in C.visible_cursors(cursors.mode):
+            at = C.cursor_position(name, cursors, view, scene.item(cursors.source))
+            if name in C.LEVEL_CURSORS and view.top <= at <= view.bottom:
+                taken.append(C.name_box(view, name, at, fonts))
+        taken.sort(key=QRectF.right)
+        painter.setFont(fonts.small)
+        for marker in markers:
+            kind, _, key = marker.name.partition(":")
+            text = trace_label(key, scene.settings) if kind == "zero" else ""
+            if not text:
+                continue
+            text = fonts.small_metrics.elidedText(text, Qt.TextElideMode.ElideRight, 0.4 * view.width)
+            row = marker.area.center().y()
+            box = QRectF(view.left + 7, row - fonts.line - 1, fonts.width(text) + 6, fonts.line)
+            if box.top() < view.top + 1:
+                box.moveTop(row + 2)
+            for other in taken:
+                if other.intersects(box):
+                    box.moveLeft(other.right() + 5)
+            painter.fillRect(box, screen)
+            painter.setPen(marker.color)
+            painter.drawText(box, Qt.AlignmentFlag.AlignCenter, text)
 
     def _draw_level_line(self, painter: QPainter, scene: Scene, view: Viewport, level: TriggerLevel) -> None:
         colors, div = scene.colors, self.level_div(scene, level)
@@ -619,7 +667,8 @@ class Screen:
     # -- cursor readout ----------------------------------------------------------------
 
     def cursor_rows(self, scene: Scene) -> list[C.CursorRow]:
-        traces = {item.key: item.trace for item in sorted(scene.items, key=lambda i: scene.keys.index(i.key))}
+        found = (scene.item(key) for key in scene.keys)
+        traces = {item.key: item.trace for item in found if item is not None}
         source = scene.settings.cursors.source
         if scene.result is not None and source in scene.result.frame.traces:
             traces.setdefault(source, scene.result.frame.traces[source])
@@ -651,11 +700,19 @@ class Screen:
         style = TraceStyle.of(scene.settings.display, 1.0)
         painter.save()
         painter.setClipRect(view.rect)
+        pixels, error = view.in_device_pixels(1.0), QColor(colors.error)
         for image in scene.phosphor:
             painter.drawImage(view.rect, image)
         for item in scene.items if not scene.phosphor else []:
-            shape = shape_trace(item, view.in_device_pixels(1.0), style, self.extremes)
+            shape = shape_trace(item, pixels, style, self.extremes)
             draw_shape_as_vectors(painter, shape, style.shade(item.color, colors.screen), style, view)
+            for columns, y in shape.clipped:
+                draw_bar_as_vectors(painter, columns, y, 3, error, view)
+        failures = self._mask_failures(scene, pixels, 1.0)
+        if failures is not None:
+            shape, columns, thick = failures
+            draw_shape_as_vectors(painter, shape, error, thick, view)
+            draw_bar_as_vectors(painter, columns, view.top + 2, 4, error, view)
         painter.restore()
         self._draw_details(painter, scene, layout, clipped=False)
         self.draw_over(painter, scene, layout)
@@ -725,10 +782,7 @@ class Drafts(QObject):
         if not self._pending:
             return live
         if self._patched is None or self._patched[0] is not live:
-            wanted = live.copy()
-            for path, value in self._pending.items():
-                _assign(wanted, path, value)
-            self._patched = live, wanted
+            self._patched = live, _with_changes(live, self._pending)
         return self._patched[1]
 
     def put(self, changes: dict[str, Any]) -> None:
@@ -755,13 +809,31 @@ class Drafts(QObject):
         self._committed = time.perf_counter()
         self._cost = self._committed - started
 
+    def forget(self, paths: set[str]) -> None:
+        """Give up wishes for settings that somebody else has just changed: the newer value counts."""
+        if self._pending and paths & {"*", *self._pending}:
+            self._pending = {} if "*" in paths else {k: v for k, v in self._pending.items() if k not in paths}
+            self._patched = None
 
-def _assign(settings: ScopeSettings, path: str, value: Any) -> None:
-    *parents, name = path.split(".")
-    target: Any = settings
-    for part in parents:
-        target = target[int(part)] if isinstance(target, list) else getattr(target, part)
-    setattr(target, name, value)
+
+def _with_changes(settings: ScopeSettings, changes: dict[str, Any]) -> ScopeSettings:
+    """A copy with other values at some paths.  It shares all other parts: gestures make one per step."""
+    wanted = copy.copy(settings)
+    own: dict[str, Any] = {}  # path -> part that was copied
+    for path, value in changes.items():
+        *parents, name = path.split(".")
+        target: Any = wanted
+        for depth, part in enumerate(parents, 1):
+            place = ".".join(parents[:depth])
+            if place not in own:
+                if isinstance(target, list):
+                    own[place] = target[int(part)] = copy.copy(target[int(part)])
+                else:
+                    own[place] = copy.copy(getattr(target, part))
+                    setattr(target, part, own[place])
+            target = own[place]
+        setattr(target, name, value)
+    return wanted
 
 
 @dataclass
@@ -852,8 +924,9 @@ class ScopeView(QWidget):
         ratio = self.devicePixelRatioF()
         screen.picture(scene, layout, self.size(), ratio).show(painter, ratio)
         held = self._drag.name if self._drag else self._held or self._flash
-        screen.draw_over(painter, scene, layout, held=held)
-        self._draw_notes(painter, scene, layout)
+        notes = self._place_notes(scene, layout)
+        screen.draw_over(painter, scene, layout, held=held, taken=[box for box, _, _ in notes])
+        self._draw_notes(painter, scene, notes)
         self._draw_pointer(painter, scene, layout)
         box = self._readout_box(scene, layout)
         if not box.isEmpty():
@@ -883,23 +956,29 @@ class ScopeView(QWidget):
             display.persistence == "infinite",
             max(0.02, display.persistence_seconds),
             display.color_grade,
-            QColor(colors.screen).lightness() < 128,
+            colors.dark,
             self.area.generation,
         )  # fmt: skip
         self.phosphor.configure(setup, self.area.running and not setup.infinite)
 
-    def _draw_notes(self, painter: QPainter, scene: Scene, layout: Layout) -> None:
+    def _place_notes(self, scene: Scene, layout: Layout) -> list[tuple[QRectF, str, QColor]]:
         """Small labels in the upper left corner: state, clipping, errors."""
-        colors, view = scene.colors, layout.view
-        x, y = view.left + 8, view.top + 8
+        x, y = layout.view.left + 8, layout.view.top + 8
         box = self._readout_box(scene, layout)
         if box.isValid() and scene.corner == "top-left":
             y = box.bottom() + 8
+        placed = []
         for text, color in self.area.notes(scene, self.role):
-            ink = QColor(color)
-            chip = draw_chip(painter, x, y, text, self.screen_painter.fonts, ink, faded(colors.screen, 0.85),
-                             mix(colors.screen, ink, 0.6))  # fmt: skip
-            y = chip.bottom() + 4
+            box = chip_box(x, y, text, self.screen_painter.fonts)
+            placed.append((box, text, QColor(color)))
+            y = box.bottom() + 4
+        return placed
+
+    def _draw_notes(self, painter: QPainter, scene: Scene, notes: list[tuple[QRectF, str, QColor]]) -> None:
+        screen = scene.colors.screen
+        for box, text, ink in notes:
+            draw_chip(painter, box.left(), box.top(), text, self.screen_painter.fonts, ink, faded(screen, 0.85),
+                      mix(screen, ink, 0.6))  # fmt: skip
 
     def _draw_pointer(self, painter: QPainter, scene: Scene, layout: Layout) -> None:
         """Time and level under the pointer and the value of the active trace there."""
@@ -1020,6 +1099,8 @@ class ScopeView(QWidget):
             return "readout", "Cursor readout. Drag it to another corner."
         for marker in reversed(self.screen_painter.markers(scene, layout)):
             if marker.area.adjusted(-2, -2, 2, 2).contains(position):
+                if marker.name == "position" and self.role == "zoom":
+                    return marker.name, "Trigger. Drag it to move the zoom window, double-click: centre."
                 return "" if marker.name == "event" else marker.name, marker.hint
         if not view.rect.adjusted(-GRAB, 0, GRAB, 0).contains(position):
             return "", ""
@@ -1148,10 +1229,13 @@ class ScopeView(QWidget):
                 area.move_window(drag.window[0] - moved * view.duration)
         elif drag.name == "position":
             fraction = (at.x() - view.left) / view.width
-            if not area.running:
+            if self.role == "zoom":
+                area.set_zoom_center((0.5 - fraction) * view.duration)
+            elif not area.running:
                 # The record stays where it is and the marker keeps to the trigger in it.
                 area.move_window(-fraction * view.duration)
             else:
+                fraction += area.settings.timebase.view_offset_s / view.duration
                 area.drafts.put({"trigger.position": min(1.0, max(0.0, round(fraction, 4)))})
         elif drag.name.startswith("zero:"):
             div = min(FULL_HEIGHT[1], max(FULL_HEIGHT[0], view.div(at.y())))
@@ -1264,6 +1348,9 @@ class ScopeView(QWidget):
             self.area.state.set(position_path(name[5:]), 0.0)
         elif name.startswith("level"):
             self.area.trigger_level_to_half()
+        elif name == "position" and self.role == "zoom":
+            self.area.set_zoom_center(0.0)
+            self.area.drafts.flush()
         elif name == "position":
             self.area.trigger_to_center()
         elif name in C.TIME_CURSORS + C.LEVEL_CURSORS:
@@ -1372,10 +1459,9 @@ class ScopeArea(QWidget):
         self.drafts = Drafts(state, self)
         self.generation = 0  # of the persistence picture
         self._active = "CH1"
-        self._pan = 0.0  # seconds the main view is moved away from the trigger
         self._zoom_divs = FULL_HEIGHT
         self._zoom_was_on = False
-        self._items: tuple[tuple, list[TraceItem]] | None = None
+        self._items: tuple[tuple, tuple[str, ...], list[TraceItem]] | None = None
         self._scales = ScaleLookup(state.instrument)
         self._tapped = -1  # number of the last frame that came through the tap
         self._waiting_since: float | None = None
@@ -1405,7 +1491,7 @@ class ScopeArea(QWidget):
         state.result.connect(self._show_result)
         state.run_state.connect(self._run_state_changed)
         state.settings_changed.connect(self._settings_changed)
-        state.references_changed.connect(self.refresh)
+        state.references_changed.connect(self._references_changed)
         state.mask_changed.connect(self._mask_changed)
         state.device_changed.connect(self.refresh)
         theme.notifier.changed.connect(self.refresh)
@@ -1455,28 +1541,36 @@ class ScopeArea(QWidget):
         self._zoom_divs = value
         self.refresh()
 
-    def items(self, colors: theme.Theme | None = None) -> list[TraceItem]:
+    @property
+    def keys(self) -> tuple[str, ...]:
+        """Traces that are switched on, also those without data."""
+        return tuple(shown_keys(self.settings, self.state.instrument.references))
+
+    def items(
+        self, colors: theme.Theme | None = None, keys: tuple[str, ...] | None = None
+    ) -> list[TraceItem]:
         """The traces of the newest record with their present scale; at most one evaluation per change."""
-        colors = colors or theme.current()
-        key = (self.result, self.settings, self._active, colors)
-        if self._items is None or any(a is not b for a, b in zip(self._items[0], key, strict=True)):
-            found = trace_items(self.result, self.settings, self.state.instrument, self._scales, self._active, colors)  # fmt: skip
-            self._items = key, found
-        return self._items[1]
+        colors, keys = colors or theme.current(), self.keys if keys is None else keys
+        parts = (self.result, self.settings, self._active, colors)
+        known = self._items
+        if known is None or known[1] != keys or any(a is not b for a, b in zip(known[0], parts, strict=True)):
+            found = trace_items(self.result, self.settings, self.state.instrument, self._scales, self._active, colors, keys)  # fmt: skip
+            self._items = known = parts, keys, found
+        return known[2]
 
     def scene(self, role: str, *, colors: theme.Theme | None = None, phosphor: tuple[QImage, ...] = ()) -> Scene:  # fmt: skip
-        settings = self.settings
+        settings, keys = self.settings, self.keys
         zoomed = settings.timebase.zoom_enabled
         return Scene(
             settings=settings,
             colors=colors or theme.current(),
-            items=self.items(colors),
+            items=self.items(colors, keys),
             window=self.main_window() if role == "main" else self.zoom_window(),
             result=self.result,
             divs=FULL_HEIGHT if role == "main" else self._zoom_divs,
             active=self._active,
             scale=lambda key: self._scales(key, settings),
-            keys=tuple(shown_keys(settings, self.state.instrument.references)),
+            keys=keys,
             mask=self.state.instrument.mask if settings.mask.enabled else None,
             lanes=(role == "zoom") == zoomed,
             axis_labels=self._axis_labels,
@@ -1494,8 +1588,7 @@ class ScopeArea(QWidget):
     # -- events ------------------------------------------------------------------------
 
     def _show_result(self, result: AnalysisResult) -> None:
-        if self._pan:
-            self._pan = self._limited_pan(self._pan)
+        self._return_to_record()
         self._feed_result(result)
         self.refresh()
 
@@ -1507,8 +1600,6 @@ class ScopeArea(QWidget):
         else:
             self._waiting_since = None
             self._wait_timer.stop()
-        if self.running and self._pan:
-            self._pan = 0.0
         self.refresh()
 
     def _mask_changed(self, _: object) -> None:
@@ -1517,8 +1608,19 @@ class ScopeArea(QWidget):
             self._known_mask = self.state.instrument.mask
             self.refresh()
 
+    def _references_changed(self, _: str) -> None:
+        self._check_active()
+        self.refresh()
+
+    def _check_active(self) -> None:
+        """The active trace has to be one of those on the screen."""
+        keys = self.keys
+        if keys and self._active not in keys:
+            self.active_channel = keys[0]
+
     def _settings_changed(self, changed: set[str]) -> None:
-        prefixes = {path.partition(".")[0] for path in changed}
+        self.drafts.forget(changed)
+        prefixes = {path.partition(".")[0] for path in changed if not path.startswith(VIEW_PATHS)}
         if prefixes & {"*", "ch1", "ch2", "timebase", "trigger", "acquisition", "math"}:
             self.generation += 1
         if prefixes & {"*", "display"}:
@@ -1531,9 +1633,7 @@ class ScopeArea(QWidget):
                 self.main.flash(path.partition(".")[2])
         if "cursors.mode" in changed:
             self._bring_cursors_into_view()
-        keys = shown_keys(self.settings, self.state.instrument.references)
-        if keys and self._active not in keys:
-            self.active_channel = keys[0]
+        self._check_active()
         self.refresh()
 
     def _check_zoom(self, rescaled: bool) -> None:
@@ -1566,14 +1666,12 @@ class ScopeArea(QWidget):
         t0, t1 = self.main_window()
         cursors = settings.cursors
         changes: dict[str, Any] = {}
-        if cursors.mode != "off" and cursors.source not in shown_keys(
-            settings, self.state.instrument.references
-        ):
+        if cursors.mode != "off" and cursors.source not in self.keys:
             changes["cursors.source"] = self._active
         shown = C.visible_cursors(cursors.mode)
         margin = 0.01 * (t1 - t0)  # a line on the frame cannot be seen
         if "t1" in shown and not all(t0 + margin <= t <= t1 - margin for t in (cursors.t1, cursors.t2)):
-            changes |= self._default_times()
+            changes |= C.standard_times(settings)
         if "y1" in shown:
             source = changes.get("cursors.source", cursors.source)
             scale, position = self._scales(source, settings), trace_position(source, settings)
@@ -1582,13 +1680,6 @@ class ScopeArea(QWidget):
                 changes |= self._default_levels(source)
         if changes:
             self.state.set_many(changes)
-
-    def _default_times(self) -> dict[str, float]:
-        t0, t1 = self.main_window()
-        return {
-            "cursors.t1": tidy(t0 + 0.3 * (t1 - t0), (t1 - t0) / 1000),
-            "cursors.t2": tidy(t0 + 0.7 * (t1 - t0), (t1 - t0) / 1000),
-        }
 
     def _default_levels(self, source: str) -> dict[str, float]:
         scale, position = self._scales(source, self.settings), trace_position(source, self.settings)
@@ -1624,7 +1715,7 @@ class ScopeArea(QWidget):
         if result.frame.seq <= self._tapped and self.running:
             traces = {key: trace for key, trace in traces.items() if key not in CHANNELS}
         for view in (self.main, self.zoom):
-            view.phosphor.feed(traces)
+            view.phosphor.feed(traces, result.frame.seq)  # a stopped record comes again and again
 
     def clear_persistence(self) -> None:
         """Start the persistence picture anew."""
@@ -1635,8 +1726,7 @@ class ScopeArea(QWidget):
 
     def main_window(self) -> tuple[float, float]:
         """Time range of the main view in seconds."""
-        t0, t1 = screen_window(self.settings)
-        return t0 + self._pan, t1 + self._pan
+        return shown_window(self.settings)
 
     def zoom_window(self) -> tuple[float, float]:
         timebase = self.settings.timebase
@@ -1661,27 +1751,40 @@ class ScopeArea(QWidget):
     @property
     def view_moved(self) -> bool:
         """The main view was moved away from the trigger position."""
-        return abs(self._pan) > 1e-9 * self.settings.timebase.seconds_per_div
+        timebase = self.settings.timebase
+        return abs(timebase.view_offset_s) > 1e-9 * timebase.seconds_per_div
 
-    def _limited_pan(self, pan: float) -> float:
-        span = self.record_span()
+    def _offset_at(self, t_start: float, seconds_per_div: float) -> float:
+        """View offset with which the main view begins at ``t_start``, or as near to it as there are data."""
+        span, duration = self.record_span(), H_DIVS * seconds_per_div
         if span is None:
             return 0.0
-        t0, t1 = screen_window(self.settings)
+        home = -duration * self.settings.trigger.position  # the border while the view is not moved
+        ends = span[0] - home, span[1] - (home + duration)
+        # A record that fits the screen has a few samples more.  They are nothing to scroll to.
+        low, high = (0.0 if abs(end) < 0.01 * duration else end for end in (min(0.0, *ends), max(0.0, *ends)))
         # Stopped, half a screen beyond the ends is allowed, so that every sample can be centred.
-        spare = 0.0 if self.running else 0.5 * (t1 - t0)
-        ends = span[0] - t0, span[1] - t1
-        return min(max(pan, min(0.0, *ends) - spare), max(0.0, *ends) + spare)
+        spare = 0.0 if self.running else 0.5 * duration
+        return tidy(min(max(t_start - home, low - spare), high + spare), 1e-7 * duration)
+
+    def _return_to_record(self) -> None:
+        """Move the main view back if it is beside the newest record, because that is shorter, say.
+
+        Records of the same length differ by parts of a sample.  That is no reason to change a setting.
+        """
+        timebase = self.settings.timebase
+        offset = self._offset_at(self.main_window()[0], timebase.seconds_per_div)
+        if abs(offset - timebase.view_offset_s) > 0.1 * timebase.seconds_per_div:
+            self.drafts.put({"timebase.view_offset_s": offset})
 
     def move_window(self, t_start: float) -> None:
         """Let the main view begin at ``t_start``, as far as there are data."""
-        self._pan = self._limited_pan(t_start - screen_window(self.settings)[0])
-        self.refresh()
+        offset = self._offset_at(t_start, self.settings.timebase.seconds_per_div)
+        self.drafts.put({"timebase.view_offset_s": offset})
 
     def center_on(self, t: float) -> None:
         """Show the instant ``t`` in the middle of the main view."""
-        t0, t1 = screen_window(self.settings)
-        self.move_window(t - 0.5 * (t1 - t0))
+        self.move_window(t - 0.5 * H_DIVS * self.settings.timebase.seconds_per_div)
 
     def scroll(self, role: str, seconds: float) -> None:
         """Move a view by ``seconds``.  While running, the main view can only move within a long record."""
@@ -1697,12 +1800,20 @@ class ScopeArea(QWidget):
             scale = next((s for s in SECONDS_PER_DIV if s >= scale * 0.999), SECONDS_PER_DIV[-1])
         else:
             scale = float(f"{scale:.4g}")
-        if self.running:
-            position = min(1.0, max(0.0, round(-t_start / (scale * H_DIVS), 4)))
-            self.drafts.put({"timebase.seconds_per_div": scale, "trigger.position": position})
+        if not self.running:
+            self.drafts.put({"timebase.seconds_per_div": scale, "timebase.view_offset_s": self._offset_at(t_start, scale)})  # fmt: skip
             return
-        self.drafts.put({"timebase.seconds_per_div": scale})
-        self.move_window(t_start)
+        duration = scale * H_DIVS
+        changes = {
+            "timebase.seconds_per_div": scale,
+            "trigger.position": min(1.0, max(0.0, round(-t_start / duration, 4))),
+            "timebase.view_offset_s": 0.0,
+        }
+        if not -duration <= t_start <= 0.0:  # with the trigger off the screen, the view itself has to move
+            changes["timebase.view_offset_s"] = tidy(
+                t_start + changes["trigger.position"] * duration, 1e-7 * duration
+            )
+        self.drafts.put(changes)
 
     def show_whole_record(self) -> None:
         span = self.record_span()
@@ -1716,9 +1827,8 @@ class ScopeArea(QWidget):
         if role == "zoom":
             self._zoom_divs = FULL_HEIGHT
             self.set_zoom_center(0.0)
-            self.drafts.flush()
-        self._pan = 0.0
-        self.refresh()
+        self.drafts.put({"timebase.view_offset_s": 0.0})
+        self.drafts.flush()
 
     # -- scales ------------------------------------------------------------------------
 
@@ -1740,8 +1850,8 @@ class ScopeArea(QWidget):
         if anchor is None:
             anchor = 0.0 if t0 <= 0.0 <= t1 else 0.5 * (t0 + t1)
         share = (anchor - t0) / (t1 - t0)
-        self.drafts.put({"timebase.seconds_per_div": new})
-        self.move_window(anchor - share * new * H_DIVS)
+        offset = self._offset_at(anchor - share * new * H_DIVS, new)
+        self.drafts.put({"timebase.seconds_per_div": new, "timebase.view_offset_s": offset})
 
     def step_vertical(self, steps: int, *, fine: bool = False, key: str = "") -> None:
         """Change the scale of a trace, by default the active one; positive steps show more volts."""
@@ -1754,9 +1864,8 @@ class ScopeArea(QWidget):
 
     def trigger_to_center(self) -> None:
         """As much time before the trigger as after it."""
-        self._pan = 0.0
-        self.state.set_many({"trigger.position": 0.5, "trigger.delay_s": 0.0})
-        self.refresh()
+        self.drafts.put({"trigger.position": 0.5, "trigger.delay_s": 0.0, "timebase.view_offset_s": 0.0})
+        self.drafts.flush()
 
     def trigger_level_to_half(self) -> None:
         """Trigger level to the middle of the signal; two levels go to a quarter and three quarters."""
@@ -1843,8 +1952,11 @@ class ScopeArea(QWidget):
 
     def place_cursors(self) -> None:
         """Bring the cursors back to their standard places on the screen."""
-        source = self.settings.cursors.source
-        self.state.set_many(self._default_times() | self._default_levels(source))
+        settings = self.settings
+        source = settings.cursors.source if settings.cursors.source in self.keys else self._active
+        self.state.set_many(
+            {"cursors.source": source} | C.standard_times(settings) | self._default_levels(source)
+        )
 
     def set_readout_corner(self, corner: str) -> None:
         self._corner = corner if corner in CORNERS else CORNERS[0]
@@ -1896,7 +2008,7 @@ class ScopeArea(QWidget):
             found.append(("Stopped", colors.error))
         elif self._waiting_since is not None and time.monotonic() - self._waiting_since > 0.4:
             found.append(("Waiting for trigger. T forces one, Ctrl+T sets the level to 50 %", colors.trigger))
-        if self.view_moved:
+        if self.view_moved and scene.result is not None:
             away = 0.5 * sum(self.main_window())
             found.append((f"Centre at {format_si(away, 's')}, double-click to go back", colors.accent))
         for item in scene.items:
@@ -2111,6 +2223,7 @@ class ScopeArea(QWidget):
         generator, buffer = QSvgGenerator(), QBuffer()
         generator.setOutputDevice(buffer)
         generator.setSize(QSize(width, height))
+        generator.setResolution(self.logicalDpiY())  # that of the font metrics, or texts get another size
         generator.setViewBox(QRect(0, 0, width, height))
         generator.setTitle("Oscilloscope screen")
         with QPainter(generator) as painter:
@@ -2131,17 +2244,24 @@ class ScopeArea(QWidget):
         self, colors: theme.Theme, width: float, height: float, painter: QPainter
     ) -> list[tuple[Screen, Scene, QRectF]]:
         """Paint the caption and divide the rest among the views."""
-        main = self.scene("main", colors=colors, phosphor=tuple(self.main.phosphor.images))
+        main = self.scene("main", colors=colors, phosphor=self._phosphor_images(self.main, colors))
         caption = self._draw_caption(painter, main, width, height)
         room = height - caption
         if not self.settings.timebase.zoom_enabled:
             return [(Screen(self.extremes), main, QRectF(0, 0, width, room))]
-        zoom = self.scene("zoom", colors=colors, phosphor=tuple(self.zoom.phosphor.images))
+        zoom = self.scene("zoom", colors=colors, phosphor=self._phosphor_images(self.zoom, colors))
         upper = math.floor(0.45 * room)
         return [
             (Screen(self.extremes), main, QRectF(0, 0, width, upper)),
             (Screen(self.extremes), zoom, QRectF(0, upper, width, room - upper)),
         ]
+
+    def _phosphor_images(self, view: ScopeView, colors: theme.Theme) -> tuple[QImage, ...]:
+        """The persistence picture of a view in the colours of ``colors``: those of the screen end in white."""
+        if colors is theme.current():
+            return tuple(view.phosphor.images)
+        names = {key: theme.trace_color(self.settings, key, colors).name() for key in colors.traces}
+        return tuple(view.phosphor.images_in(names, colors.dark))
 
     @staticmethod
     def _draw_export_readout(painter: QPainter, screen: Screen, scene: Scene, layout: Layout) -> None:
@@ -2231,8 +2351,9 @@ def caption_entries(scene: Scene) -> list[tuple[str, str]]:
         position = trace_position(key, settings)
         if position:
             text += f" {position:+.4g} div"
-        if item is not None and item.trace.label:
-            text += f" “{item.trace.label}”"
+        name = trace_label(key, settings) or (item.trace.label if item is not None else "")
+        if name:
+            text += f" “{name}”"
         entries.append((text, key))
     entries.append((f"{format_compact(settings.timebase.seconds_per_div, 's')}/div", ""))
     if settings.timebase.zoom_enabled:

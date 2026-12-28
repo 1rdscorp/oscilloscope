@@ -281,9 +281,9 @@ def test_picker_searches_and_adds(state, show, feed, qtbot):
 def test_remove_reset_and_sources(state, show, feed, qtbot):
     panel = show(MeasurementsPanel)
     panel.add(["vpp", "freq"], "CH1")
-    feed(CH1=sine(), CH2=sine(amplitude=3))
-    feed(CH1=sine(), CH2=sine(amplitude=3))
-    qtbot.waitUntil(lambda: panel.model.cells(0)[7] == "2", timeout=2000)
+    state.instrument.run()
+    qtbot.waitUntil(lambda: int(panel.model.cells(0)[7]) >= 2, timeout=8000)
+    feed(CH1=sine(), CH2=sine(amplitude=3))  # stops the scope
     qtbot.mouseClick(panel.reset_button, Qt.MouseButton.LeftButton)
     assert panel.model.cells(0)[7] == "0"
     panel._replace(state.settings.measurements[0], source="CH2")
@@ -330,8 +330,13 @@ def test_trend_histogram_and_single_cycles(state, show, feed, qtbot):
         y = panel.trend.curve.getData()[1]
         return 0 if y is None else len(y)
 
+    feed(CH1=sine())
+    assert points() == 0  # looking at a stored record is not measuring
     for f in (900.0, 1000.0, 1100.0):
-        feed(CH1=sine(f=f))
+        state.instrument.device.set_signal("CH1", "sine", frequency=f, amplitude=4.0)
+        with qtbot.waitSignal(state.result, timeout=5000):
+            state.instrument.single()
+        qtbot.waitUntil(lambda: not state.instrument.pending, timeout=5000)
     qtbot.waitUntil(lambda: points() == 3, timeout=2000)
     panel.trend.kind.button("histogram").click()
     assert "within 1/2/3 σ" in panel.trend.summary.text()

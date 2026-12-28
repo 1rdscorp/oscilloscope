@@ -20,7 +20,7 @@ from typing import Any
 
 import numpy as np
 from PySide6.QtCore import QEvent, QRectF, QSize, Qt, QTimer
-from PySide6.QtGui import QColor, QFontMetrics, QFontMetricsF, QHideEvent, QPainter, QPaintEvent, QResizeEvent
+from PySide6.QtGui import QColor, QFontMetrics, QFontMetricsF, QPainter, QPaintEvent, QResizeEvent
 from PySide6.QtWidgets import (
     QButtonGroup,
     QCheckBox,
@@ -87,6 +87,7 @@ class MeterReading:
 
     channel: str = ""
     unit: str = "V"
+    scale: tuple = ()  # settings that turn volts into this unit; readings compare only if it is the same
     dc: float = _NAN
     ac: float = _NAN
     rms: float = _NAN
@@ -233,7 +234,8 @@ class StreamMeter:
         if channel not in plan.channels:
             self.reading = MeterReading(channel=channel, sampled=False)
             return
-        gain, offset = self._units(plan, channel)
+        settings = self._instrument.settings.channel(channel)
+        gain, offset = self._units(plan, channel, settings)
         code = None if config.level is None or not gain else (config.level - offset) / gain
         key = (channel, plan.sample_rate, plan.range_of(channel), gain < 0, config.gate_s, config.slope, code)
         if key != self._key:
@@ -244,11 +246,10 @@ class StreamMeter:
             self._counter.gaps = 0
         self._counter.feed(block.samples, discontinuity=block.discontinuity)
         self._counts += np.bincount(block.samples, minlength=256)
-        self._publish(plan, config, gain, offset)
+        self._publish(plan, config, settings, gain, offset)
 
-    def _units(self, plan: AcquisitionPlan, channel: str) -> tuple[float, float]:
+    def _units(self, plan: AcquisitionPlan, channel: str, settings: T.ChannelSettings) -> tuple[float, float]:
         """(units per ADC code, value of code 0): the input itself, without coupling and filters."""
-        settings = self._instrument.settings.channel(channel)
         scale = ChannelScale.of(
             self._instrument.engine.calibration, channel, plan.range_of(channel), plan.sample_rate
         )
@@ -271,14 +272,22 @@ class StreamMeter:
         self._key = key
         self._counts[:] = 0
 
-    def _publish(self, plan: AcquisitionPlan, config: MeterConfig, gain: float, offset: float) -> None:
+    def _publish(
+        self,
+        plan: AcquisitionPlan,
+        config: MeterConfig,
+        settings: T.ChannelSettings,
+        gain: float,
+        offset: float,
+    ) -> None:
         """Put the counter's state into the reading, and new voltages when their time is over."""
         counter, old = self._counter, self.reading
         found = counter.reading or counter.partial  # long gates show what they have so far
-        settings = self._instrument.settings.channel(config.channel)
+        scale = (settings.unit, settings.scale, settings.unit_offset, settings.user_offset_v)
         changes: dict[str, object] = {
             "channel": config.channel,
             "unit": settings.unit,
+            "scale": scale,
             "step": abs(gain),
             "window": tuple(sorted((offset + gain, offset + 254 * gain))),
             "sampled": True,
@@ -297,7 +306,7 @@ class StreamMeter:
             changes |= voltages(self._counts, gain, offset)
             changes["voltage_count"] = old.voltage_count + 1
             self._counts[:] = 0
-        elif old.channel != config.channel:
+        elif (old.channel, old.scale) != (config.channel, scale):
             changes |= dict.fromkeys(("dc", "ac", "rms", "low", "high"), _NAN)
         with self._wake:
             if not self._reset_total:
@@ -514,6 +523,7 @@ class MeterPanel(Panel):
         self._count_mode = self._load("count_mode", "frequency")
         self._null: float | None = None
         self._extremes: dict[str, tuple[float, float]] = {}
+        self._scale: tuple = ()  # of the readings that both of them come from
         self._seen = -1
         self._ppm = 0.0
         layout = QHBoxLayout(self)
@@ -672,10 +682,9 @@ class MeterPanel(Panel):
         self._timer.start()
         self.refresh()
 
-    def hideEvent(self, event: QHideEvent) -> None:
-        super().hideEvent(event)
+    def deactivated(self) -> None:
         self._timer.stop()
-        if not self.keep_counting.isChecked() and not event.spontaneous():
+        if not self.keep_counting.isChecked():
             self.meter.stop()
 
     def resizeEvent(self, event: QResizeEvent) -> None:
@@ -774,8 +783,20 @@ class MeterPanel(Panel):
         reading = self.meter.reading
         if reading.channel != self.meter.config.channel:
             reading = MeterReading(channel=self.meter.config.channel)
+        if reading.scale and reading.scale != self._scale:
+            self._scale_changed(reading.scale)
         self._show_voltages(reading)
         self._show_counter(reading)
+
+    def _scale_changed(self, scale: tuple) -> None:
+        """Another probe factor, unit or offset: earlier values cannot be compared with those from now on."""
+        self._scale = scale
+        self._extremes.clear()
+        if self._null is not None:
+            self.null_button.setChecked(False)
+            self.state.message.emit(
+                "The scale of the channel has changed. Press Null again to set a new reference.", 6000
+            )
 
     def _show_voltages(self, reading: MeterReading) -> None:
         live = self.state.instrument.running and reading.sampled

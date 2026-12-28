@@ -18,6 +18,7 @@ import logging
 import os
 import subprocess
 import sys
+import threading
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -43,6 +44,8 @@ EXIT_SCRIPT_UNREADABLE = 0xFFFD0000
 
 _INSTALL_TIMEOUT = 300.0  # s; Windows may make a restore point or search for drivers
 _STATUS_TIMEOUT = 60.0  # s; Get-PnpDevice is slow on the first call
+#: Held while the script changes something.  Two of them at once would remove each other's certificate.
+_changing = threading.Lock()
 
 
 class DriverSetupError(Exception):
@@ -262,8 +265,19 @@ class DriverSetup:
         return ""
 
     @property
+    def running(self) -> bool:
+        """The driver is being installed or removed, by this object or any other of this program."""
+        return _changing.locked()
+
+    @property
     def log_path(self) -> Path | None:
-        return self.folder / LOG_FILE if self.folder is not None else None
+        if self.folder is None:
+            return None
+        # Where the script writes if its own folder is read-only.  It deletes this file at every start.
+        spare = (
+            Path(os.environ.get("SystemRoot", r"C:\Windows")) / "Logs" / "ScopeStudio6022-driver-setup.log"
+        )
+        return spare if self.platform == "win32" and spare.is_file() else self.folder / LOG_FILE
 
     def log_tail(self, lines: int = 200) -> str:
         """The end of the log of the last runs, "" if there is none."""
@@ -305,6 +319,17 @@ class DriverSetup:
 
     def _change(self, action: Action, window: int) -> DriverResult:
         runner = self._ready_runner()
+        if not _changing.acquire(blocking=False):
+            raise DriverSetupError(
+                "The driver setup is already running.",
+                "Look for a question from Windows behind other windows, and answer it.",
+            )
+        try:
+            return self._run_script(runner, action, window)
+        finally:
+            _changing.release()
+
+    def _run_script(self, runner: Runner, action: Action, window: int) -> DriverResult:
         try:
             code = runner.elevated(powershell_path(), self._arguments(action), window, _INSTALL_TIMEOUT)
         except LaunchError as error:

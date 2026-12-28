@@ -52,7 +52,7 @@ from scopestudio.instrument import AnalysisResult
 from scopestudio.io.session import Session, save_session
 from scopestudio.trigger.engine import TriggerInput, describe, find_triggers
 from scopestudio.ui import icons, theme
-from scopestudio.ui.docks.base import Panel
+from scopestudio.ui.docks.base import Panel, is_seen
 from scopestudio.ui.docks.common import (
     NUMBER_ALIGNMENT,
     AdaptiveSplitter,
@@ -416,7 +416,7 @@ class OverlayPage(QWidget):
         layout.addWidget(self.plot, 1)
 
     def refresh(self) -> None:
-        if self.isVisible():
+        if is_seen(self):
             self._update()
 
     def _view(self, frames: Sequence[T.Frame]) -> tuple[tuple[float, float], tuple[float, float]]:
@@ -455,7 +455,7 @@ class OverlayPage(QWidget):
         """Draw the frame that is on the screen as a line."""
         latest = self.state.latest
         trace = latest.frame.traces.get(self.source.currentData()) if latest is not None else None
-        if trace is None or not self.live.isChecked() or not self.isVisible():
+        if trace is None or not self.live.isChecked() or not is_seen(self):
             self.curve.setData([], [])
             return
         part = trace.slice(*self.box.viewRange()[0])
@@ -665,7 +665,7 @@ class HistoryPanel(Panel):
         self.play_button = tool_button("", "Play the history", checkable=True)
         self.play_button.toggled.connect(self._play_toggled)
         self.next = tool_button("", "Next acquisition", lambda: self.step(1))
-        self.last = tool_button("", "Newest acquisition", lambda: self.show_index(len(self.model.frames) - 1))
+        self.last = tool_button("", "Newest acquisition", self.show_newest)
         self.slider = QSlider(Qt.Orientation.Horizontal)
         self.slider.setMinimumWidth(100)
         self.slider.setToolTip("Drag through the acquisitions")
@@ -738,6 +738,7 @@ class HistoryPanel(Panel):
 
     def hideEvent(self, event: QHideEvent) -> None:
         super().hideEvent(event)
+        # A replay goes on while another tab or a minimised window covers the list, but not without a panel.
         if not event.spontaneous():
             self.play_button.setChecked(False)
 
@@ -746,7 +747,7 @@ class HistoryPanel(Panel):
         self._show_position()
 
     def _settings_changed(self) -> None:
-        if self.isVisible():
+        if self.seen:
             self.table.viewport().update()
             self.overlay.refresh()
 
@@ -842,6 +843,10 @@ class HistoryPanel(Panel):
         else:
             self._present(frame)
         self._reveal(index)
+
+    def show_newest(self) -> None:
+        self._refresh.flush()  # the list is updated a few times a second only
+        self.show_index(len(self.model.frames) - 1)
 
     def _present(self, frame: T.Frame) -> None:
         self._wanted = None

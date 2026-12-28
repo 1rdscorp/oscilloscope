@@ -4,7 +4,6 @@
 from __future__ import annotations
 
 import sys
-import time
 from collections.abc import Callable
 from dataclasses import dataclass
 from functools import partial
@@ -31,7 +30,7 @@ from PySide6.QtWidgets import (
 
 from scopestudio.core.units import format_compact
 from scopestudio.device import protocol
-from scopestudio.device.base import DeviceDisconnected, DeviceDriverMissing, DeviceInfo, ScopeDevice
+from scopestudio.device.base import DeviceDriverMissing, DeviceInfo, ScopeDevice
 from scopestudio.device.discovery import (
     DeviceDiagnosis,
     DeviceState,
@@ -39,12 +38,11 @@ from scopestudio.device.discovery import (
     FoundDevice,
     diagnose,
     find_devices,
-    open_device,
 )
 from scopestudio.device.driver_setup import DriverResult, DriverSetup, DriverStatus, Outcome
-from scopestudio.device.transport import DeviceInUse, UsbBackend
-from scopestudio.instrument import Instrument
+from scopestudio.device.transport import UsbBackend
 from scopestudio.ui import theme
+from scopestudio.ui.connector import DEMO_DEVICE, Connector, is_connected
 from scopestudio.ui.dialogs.about import as_text, system_info
 from scopestudio.ui.dialogs.help import Dialog, Notice, label, scrolled
 from scopestudio.ui.state import AppState
@@ -54,13 +52,8 @@ from scopestudio.ui.widgets import (
     action_button,
 )
 
-#: QSettings key with the serial number of the last device, or ``DEMO`` for the demo device.
-LAST_DEVICE_KEY = "device/last"
-DEMO = "demo"
-
 _SEARCH_INTERVAL = 2000  # ms
 _DETAILS_INTERVAL = 1000  # ms
-_RACE_SECONDS = 4.0  # that another connection attempt of this program may take
 
 _STATE_TEXTS = {
     DeviceState.READY: "Ready",
@@ -79,75 +72,15 @@ _UDEV_FILE = "/etc/udev/rules.d/60-scopestudio6022.rules"
 # --------------------------------------------------------------------------------------
 
 
-def is_connected(instrument: Instrument, found: FoundDevice) -> bool:
-    """Whether ``found`` is the device in use."""
-    info = instrument.device_info
-    if info is None:
-        return False
-    if found.is_demo or info.is_demo:
-        return found.is_demo == info.is_demo
-    return info.serial == found.serial if found.serial else info.location == found.location
-
-
-def connect_device(
-    state: AppState,
-    found: FoundDevice,
-    done: Callable[[DeviceInfo], None],
-    failed: Callable[[Exception], None],
-    *,
-    again: bool = False,
-    scenario: str = "",
-    backend: UsbBackend | None = None,
-) -> None:
-    """Open ``found`` in the background, use it from now on and start acquiring.
-
-    The device in use stays connected if the new one cannot be opened.  ``again`` opens a device anew that is
-    in use already.  ``scenario`` is for the demo device.
-    """
-    instrument = state.instrument
-
-    def work() -> DeviceInfo:
-        if again and is_connected(instrument, found):
-            instrument.disconnect()
-        if not _is_ready(instrument, found):
-            _open(instrument, found, backend)
-        if scenario:
-            instrument.load_scenario(scenario)
-        else:
-            instrument.run()
-        info = instrument.device_info
-        if info is None:
-            raise DeviceDisconnected("The scope was disconnected.", "Check the USB cable and try again.")
-        return info
-
-    def finished(info: DeviceInfo) -> None:
-        state.preferences.setValue(LAST_DEVICE_KEY, DEMO if info.is_demo else info.serial)
-        done(info)
-
-    state.run_in_background(work, finished, failed)
-
-
-def _is_ready(instrument: Instrument, found: FoundDevice) -> bool:
-    """Connected, and the engine has it too: another thread may be in the middle of connecting."""
-    return is_connected(instrument, found) and instrument.engine.device is not None
-
-
-def _open(instrument: Instrument, found: FoundDevice, backend: UsbBackend | None) -> None:
-    try:
-        device = open_device(found, backend=backend)
-    except DeviceInUse:
-        # The main window connects a scope by itself when it is plugged in.  It may just be doing so.
-        deadline = time.monotonic() + _RACE_SECONDS
-        while time.monotonic() < deadline:
-            if _is_ready(instrument, found):
-                return
-            time.sleep(0.05)
-        raise
-    try:
-        instrument.connect(device)
-    except Exception:
-        device.close()
-        raise
+def connector_of(dialog: QWidget, backend: UsbBackend | None = None, platform: str = "") -> Connector:
+    """The connector of the window that ``dialog`` belongs to; a dialog on its own gets one."""
+    parent = dialog.parentWidget()
+    while parent is not None:
+        found = getattr(parent, "connector", None)
+        if found is not None:
+            return found
+        parent = parent.parentWidget()
+    return Connector(dialog.state, dialog, backend=backend, platform=platform)
 
 
 @dataclass(frozen=True)
@@ -295,7 +228,7 @@ _DEMO_ROW = _Row(
     "Always available",
     "The demo device needs no hardware.",
     "It produces test signals, serial buses and power waveforms, and behaves like the real scope.",
-    FoundDevice("Demo device", is_demo=True),
+    DEMO_DEVICE,
 )
 
 
@@ -602,6 +535,8 @@ class DriverPage(QWidget):
         self.driver = driver
         self.busy = False
         self._checked = False
+        self._elsewhere = False  # another window is changing the driver
+        self._status: DriverStatus | None = None
         content = QWidget()
         self._layout = QVBoxLayout(content)
         self._layout.setContentsMargins(12, 12, 12, 12)
@@ -657,9 +592,9 @@ class DriverPage(QWidget):
         self._sections = QVBoxLayout()
         self._sections.setSpacing(0)
         self._layout.addLayout(self._sections)
-        self._add_section("What is done", _DRIVER_STEPS, open_=True)
+        self._steps = self._add_section("What is done", _DRIVER_STEPS, open_=True)
         self._add_section("By hand with Zadig", _ZADIG)
-        self._add_section("By hand with the Device Manager", _DEVICE_MANAGER)
+        self._by_hand = self._add_section("By hand with the Device Manager", _DEVICE_MANAGER)
         self._add_section("Back to the driver from Hantek", _VENDOR)
         self.log_section = Section("Log")
         self.log_section.add_wide(self.log_view)
@@ -667,7 +602,7 @@ class DriverPage(QWidget):
         self._sections.addWidget(self.log_section)
         self._show_log()
 
-    def _add_section(self, title: str, text: str, open_: bool = False) -> None:
+    def _add_section(self, title: str, text: str, open_: bool = False) -> Section:
         section = Section(title)
         body = label(text)
         body.setTextInteractionFlags(
@@ -676,41 +611,80 @@ class DriverPage(QWidget):
         section.add_wide(body)
         section.set_collapsed(not open_)
         self._sections.addWidget(section)
+        return section
 
     def activated(self) -> None:
         """Ask Windows once when the page is opened first; that takes a few seconds."""
-        if self.driver.platform == "win32" and not self._checked:
+        if self.driver.platform != "win32":
+            return
+        self.refresh()
+        if not self._checked and not self._elsewhere:
+            self.check()
+
+    def refresh(self) -> None:
+        """Follow a setup that was started in another window."""
+        elsewhere = self.driver.running and not self.busy
+        if elsewhere == self._elsewhere:
+            return
+        self._elsewhere = elsewhere
+        self._update_buttons()
+        if elsewhere:
+            self.result.show_message(
+                "info",
+                "The driver setup is running already.",
+                "Look for a question from Windows behind other windows, and answer it.",
+            )
+        else:
+            self.result.clear()
             self.check()
 
     def check(self) -> None:
+        self._checked = True
         if self.driver.problem:
             self.status.show_message("warn", self.driver.problem, "The manual ways below work without it.")
-            self.install_button.setEnabled(False)
-            self.remove_button.setEnabled(False)
+            self._update_buttons()
             return
-        self._checked = True
         self.check_button.setEnabled(False)
         self.status.show_message("info", "Asking Windows about the driver…")
         self._dialog.run_in_background(self.driver.status, self._show_status, self._status_failed)
 
     def _show_status(self, status: DriverStatus) -> None:
-        self.check_button.setEnabled(not self.busy)
-        good = all(d.usable for d in status.devices) and bool(status.devices or status.own_packages)
+        self._status = status
+        ready = bool(status.devices) and all(d.usable for d in status.devices)
+        good = ready or (not status.devices and bool(status.own_packages) and not status.is_arm)
         hint = ""
-        if status.is_arm:
-            good = False
-            hint = "This is Windows for ARM, which refuses this kind of signature. Use the Device Manager."
+        if status.is_arm and not ready:
+            hint = (
+                "This is Windows for ARM, which refuses the signature of this program. Assign the driver by hand with "
+                "the Device Manager, as described below."
+            )
+            self._steps.set_collapsed(True)
+            self._by_hand.set_collapsed(False)
         elif status.other_packages and not good:
             hint = f"Drivers of other programs for this scope: {', '.join(status.other_packages)}."
         self.status.show_message("ok" if good else "warn", status.summary, hint)
-        self.remove_button.setEnabled(bool(status.own_packages) and not self.busy)
         self.install_button.setText(
             "Set up the driver again" if status.own_packages else "Set up the USB driver"
         )
+        self._update_buttons()
 
     def _status_failed(self, error: Exception) -> None:
-        self.check_button.setEnabled(not self.busy)
+        self._update_buttons()
         self.status.show_message("warn", str(error), getattr(error, "hint", ""))
+
+    def _update_buttons(self) -> None:
+        free = not self.busy and not self._elsewhere
+        possible = free and not self.driver.problem
+        arm = self._status is not None and self._status.is_arm
+        self.check_button.setEnabled(free)
+        self.install_button.setEnabled(possible and not arm)
+        self.install_button.setToolTip(
+            "Windows for ARM does not accept the driver package of this program"
+            if arm
+            else "Installs WinUSB for the scope. Windows asks for permission"
+        )
+        # As long as Windows has not answered, there may be something to remove.
+        self.remove_button.setEnabled(possible and (self._status is None or bool(self._status.own_packages)))
 
     def install(self) -> None:
         self._run(self.driver.install, "Installing the driver. Answer the question from Windows with Yes.")
@@ -729,8 +703,12 @@ class DriverPage(QWidget):
     def _run(self, action: Callable[[int], DriverResult], text: str) -> None:
         self._set_busy(True)
         self.result.show_message("info", text, "This can take a minute.")
-        self._dialog.run_in_background(
-            partial(action, int(self.window().winId())), self._finished, self._failed
+        dialog = self._dialog
+        # Windows cannot change the driver of a scope that a program is using, and asks for a restart instead.
+        dialog.connector.release_for(
+            partial(action, int(self.window().winId())),
+            dialog.if_alive(self._finished),
+            dialog.if_alive(self._failed),
         )
 
     def _finished(self, result: DriverResult) -> None:
@@ -755,8 +733,7 @@ class DriverPage(QWidget):
     def _set_busy(self, busy: bool) -> None:
         self.busy = busy
         self.progress.setVisible(busy)
-        for button in (self.install_button, self.remove_button, self.check_button):
-            button.setEnabled(not busy)
+        self._update_buttons()
 
     def _show_log(self) -> None:
         text = self.driver.log_tail()
@@ -824,8 +801,9 @@ class DeviceDialog(Dialog):
     ) -> None:
         super().__init__(state, "Oscilloscope", (720, 540), parent)
         self.search: SearchResult | None = None
-        self.busy = False
+        self.busy = False  # a device is being connected, here or by the main window
         self.failure: Exception | None = None
+        self.connector = connector_of(self, backend, platform)
         self._backend = backend
         self._platform = platform
         self._searching = False
@@ -842,8 +820,10 @@ class DeviceDialog(Dialog):
         self._timer.timeout.connect(self._tick)
         self.tabs.currentChanged.connect(self._page_changed)
         state.device_changed.connect(self._device_changed)
+        self.connector.changed.connect(self._follow_connector)
         self.show_page(page)
         self.update_buttons()
+        self._follow_connector()
 
     def _make_buttons(self) -> None:
         action = QDialogButtonBox.ButtonRole.ActionRole
@@ -888,6 +868,8 @@ class DeviceDialog(Dialog):
     def _tick(self) -> None:
         if self.tabs.currentWidget() is self.details:
             self.details.refresh()
+        elif self.tabs.currentWidget() is self.driver:
+            self.driver.activated()
         elif self.tabs.currentWidget() is self.devices and not self.busy:
             self.start_search()
 
@@ -917,50 +899,31 @@ class DeviceDialog(Dialog):
         if row is None or not row.usable or self.busy:
             return
         self.failure = None
-        self._set_busy(True)
-        first = row.state in (DeviceState.NO_FIRMWARE, DeviceState.FOREIGN_FIRMWARE)
-        self.devices.notice.show_message(
-            "info",
-            f"Connecting to {row.found.label}…",
-            "The firmware is loaded, which takes about two seconds. The first time on this PC, Windows needs up "
-            "to a minute to set up the scope again."
-            if first
-            else "",
-        )
-        connect_device(
-            self.state,
-            row.found,
-            self.if_alive(self._connected),
-            self.if_alive(self._connect_failed),
-            again=True,
-            backend=self._backend,
-        )
+        self.connector.connect(row.found)
 
-    def _connected(self, info: DeviceInfo) -> None:
-        self._set_busy(False)
-        self.start_search()
-        self.devices.refresh()
-        self.state.message.emit(f"Connected to {info.model}", 4000)
+    def _follow_connector(self) -> None:
+        """Show what is going on, whether it was started here or by the main window."""
+        connector = self.connector
+        if connector.busy:
+            self.failure = None
+            if not self.busy:
+                self._set_busy(True)
+            self.devices.notice.show_message("info", connector.title, connector.hint)
+        elif self.busy:
+            self._set_busy(False)
+            if connector.failure is not None:
+                self._connect_failed(connector.failure)
+            self.start_search()
 
     def _connect_failed(self, error: Exception) -> None:
-        self._set_busy(False)
         self.failure = error
         self.devices.refresh()
         self.devices.notice.show_error(error)
         self.devices.driver_button.setVisible(isinstance(error, DeviceDriverMissing))
-        self.start_search()
 
     def disconnect_device(self) -> None:
         self.failure = None
-        # The main window has to know that this is the user's wish, or it connects the scope again at once.
-        connector = getattr(self.parent(), "connector", None)
-        if connector is not None:
-            connector.disconnect()
-            return
-        self._set_busy(True)
-        self.run_in_background(
-            self.state.instrument.disconnect, lambda _: self._set_busy(False), self._connect_failed
-        )
+        self.connector.disconnect()
 
     def _device_changed(self, _info: Any) -> None:
         self.devices.refresh()

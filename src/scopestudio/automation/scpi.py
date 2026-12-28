@@ -28,11 +28,10 @@ import socket
 import sys
 import threading
 import time
-import typing
 from collections import deque
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, field, is_dataclass, replace
-from typing import Any
+from typing import Any, TypeVar
 
 import numpy as np
 
@@ -57,7 +56,7 @@ from scopestudio.dsp.spectrum import WINDOWS, Spectrum, compute_spectrum, find_p
 from scopestudio.instrument import AnalysisResult, Instrument
 from scopestudio.io.paths import FileError
 from scopestudio.io.presets import PresetStore
-from scopestudio.io.session import dump_json, json_ready, settings_from_json
+from scopestudio.io.session import dump_json, json_ready
 from scopestudio.trigger.engine import level_50_percent
 
 log = logging.getLogger(__name__)
@@ -97,6 +96,7 @@ ERRORS = {
     -310: "System error",
     -350: "Queue overflow",
     -363: "Input buffer overrun",
+    -410: "Query INTERRUPTED",
 }
 
 
@@ -387,6 +387,21 @@ class Text(Kind):
         return quote(str(value))
 
 
+class Expression(Text):
+    """What a math channel computes."""
+
+    def parse(self, p: Param) -> str:
+        text = super().parse(p)
+        self.check(text)
+        return text
+
+    def check(self, value: Any) -> None:
+        from scopestudio.dsp.math_channels import validate
+
+        if problem := validate(value):
+            raise ScpiError(-224, problem)
+
+
 class Color(Kind):
     """``#RRGGBB`` as a string, or empty for the colour of the theme."""
 
@@ -407,26 +422,34 @@ class Color(Kind):
 class Source(Kind):
     """A trace.  ``CHANnel1`` is accepted for ``CH1`` because other makes call it that."""
 
-    def __init__(self, names: Sequence[str] = SOURCES) -> None:
+    def __init__(self, names: Sequence[str] = SOURCES, *, empty: bool = False) -> None:
+        """``empty`` allows an empty text for *none* or *automatic*."""
         self.names = names
+        self._empty = empty
         kinds = dict.fromkeys(name.rstrip("0123456789") for name in names)
         self.syntax = "|".join(f"{kind}<n>" for kind in kinds)
 
     def parse(self, p: Param) -> str:
         name = re.sub(r"^(CHANNEL|CHAN)(?=\d)", "CH", p.text.strip().upper())
         name = re.sub(r"^REFERENCE(?=\d)", "REF", name)
-        if name not in self.names:
+        if name not in self.names and (name or not self._empty):
             raise ScpiError(-224, f"{p.text!r} is not a source, use one of {', '.join(self.names)}")
         return name
 
     def check(self, value: Any) -> None:
-        if value not in self.names:
-            raise ScpiError(-224, f"{value!r} is not a source, use one of {', '.join(self.names)}")
+        self.parse(Param(str(value)))
 
 
 # --------------------------------------------------------------------------------------
 # Waiting until the instrument is done
 # --------------------------------------------------------------------------------------
+
+
+Result = TypeVar("Result")
+
+
+class AcquisitionEnded(Exception):
+    """An acquisition ended without the record that was waited for.  The text says why."""
 
 
 class Completion:
@@ -440,7 +463,12 @@ class Completion:
         self._instrument = instrument
         self._changed = threading.Condition()
         self._armed = False  # this user has asked for a single acquisition
+        self._before: int | None = None  # the acquisition before it, until its record has been fetched
+        self._forced = False  # and has not wanted to wait for its trigger
+        self._old: int | None = None  # number of the newest record from before run()
+        self._problem: Exception | None = None  # what the instrument has reported since the start
         self._unsubscribe = [instrument.subscribe(name, self._notify) for name in ("result", "state")]
+        self._unsubscribe.append(instrument.subscribe("error", self._note_problem))
 
     def close(self) -> None:
         for unsubscribe in self._unsubscribe:
@@ -450,10 +478,39 @@ class Completion:
         with self._changed:
             self._changed.notify_all()
 
+    def _note_problem(self, error: Exception) -> None:
+        self._problem = error
+        self._notify(error)
+
+    def _pause(self) -> None:
+        with self._changed:
+            self._changed.wait(0.02)
+
+    # -- telling the instrument what to do ---------------------------------------------
+
+    def run(self) -> None:
+        if self._armed or not self._instrument.running:
+            self.start(self._instrument.run)
+        else:
+            self._instrument.run()
+
+    def start(self, action: Callable[[], Result]) -> Result:
+        """Let ``action`` start a continuous run.  Records from before are not taken for its results."""
+        self._before = None
+        self._instrument.wait_idle(ANALYSIS_TIMEOUT)
+        self._old = self._newest()
+        return action()
+
     def single(self) -> None:
         self._instrument.engine.stop()  # so that all samples are taken from now on
+        before = self._instrument.acquisition
+        self._forced, self._problem = False, None
         self._instrument.single()
-        self._armed = True
+        self._armed, self._before = True, before
+
+    def force(self) -> None:
+        self._forced = True
+        self._instrument.force_trigger()
 
     def stop(self) -> None:
         self._instrument.stop()
@@ -461,6 +518,8 @@ class Completion:
     def show(self, frame: T.Frame) -> None:
         """Show a frame from a file or from the history."""
         self._instrument.show_frame(frame)
+
+    # -- waiting for it ----------------------------------------------------------------
 
     @property
     def busy(self) -> bool:
@@ -476,50 +535,156 @@ class Completion:
         while self.busy:
             if cancelled() or (deadline is not None and time.monotonic() >= deadline):
                 return False
-            with self._changed:
-                self._changed.wait(0.02)
+            self._pause()
         return True
 
     def settle(self, cancelled: Callable[[], bool] = lambda: False) -> None:
-        """Wait until the newest result belongs to the present settings.
+        """Wait until the newest result belongs to the present settings, and to the present run.
 
         While running that takes one more record, which may not come without a trigger: the older one has
         to do then.
         """
         instrument, deadline = self._instrument, time.monotonic() + RECORD_TIMEOUT
         while instrument.running and time.monotonic() < deadline and not cancelled():
-            if instrument.last is not None and _same_analysis(instrument.last.settings, instrument.settings):
+            last = instrument.last
+            if (
+                last is not None
+                and not last.repeated  # an old record under the new settings, while a new one is on its way
+                and last.frame.seq != self._old
+                and _same_analysis(last.settings, instrument.settings)
+            ):
                 return
-            with self._changed:
-                self._changed.wait(0.02)
+            self._pause()
         if not instrument.running:
             self.wait(ANALYSIS_TIMEOUT, cancelled)
 
     def capture(self, timeout: float, cancelled: Callable[[], bool] = lambda: False) -> AnalysisResult:
-        """Acquire one fresh record.  Raises TimeoutError, also when cancelled.
+        """Acquire one fresh record, or a complete average, envelope or set of segments.
 
-        In the trigger mode AUTO a record is taken without a trigger after the usual time.
+        In the trigger mode AUTO a record is taken without a trigger after the usual time if not a single
+        trigger has come.  Raises TimeoutError, also when cancelled, and AcquisitionEnded if somebody else
+        ends the acquisition.
         """
-        instrument, begin = self._instrument, time.monotonic()
-        trigger = instrument.settings.trigger
         self.single()
-        if trigger.mode is T.TriggerMode.AUTO:
-            patience = trigger.auto_timeout_s + instrument.engine.plan.duration
-            if not self.wait(min(patience, timeout), cancelled) and patience < timeout:
-                instrument.force_trigger()
-        if self.wait(timeout - (time.monotonic() - begin), cancelled) and instrument.last is not None:
-            return instrument.last
-        self.stop()
-        raise TimeoutError(f"There was no trigger within {timeout:g} s.")
+        try:
+            automatic = self._instrument.settings.trigger.mode is T.TriggerMode.AUTO
+            return self._fetch(timeout, cancelled, automatic)
+        except TimeoutError:
+            self.stop()
+            raise
+
+    def next(self, timeout: float, cancelled: Callable[[], bool] = lambda: False) -> AnalysisResult:
+        """The next record: that of :meth:`single`, else the first one that is newer than the call.
+
+        Raises TimeoutError, also when cancelled, and AcquisitionEnded.
+        """
+        if self._before is not None:
+            return self._fetch(timeout, cancelled)
+        instrument, deadline = self._instrument, time.monotonic() + timeout
+        # A change of settings turns an old record into a new result, so records are compared.
+        instrument.wait_idle(timeout)
+        before = self._newest()
+        while instrument.last is None or self._newest() == before:
+            if cancelled() or time.monotonic() >= deadline:
+                hint = "" if instrument.running else " The scope is stopped, start it with run()."
+                raise TimeoutError(f"There was no new record within {timeout:g} s.{hint}")
+            self._pause()
+        return instrument.last
+
+    def _newest(self) -> int | None:
+        last = self._instrument.last
+        return last.frame.seq if last is not None else None
+
+    def _fetch(
+        self, timeout: float, cancelled: Callable[[], bool], automatic: bool = False
+    ) -> AnalysisResult:
+        """The record of the acquisition that :meth:`single` has started, when it is complete.
+
+        ``automatic``: force one after the usual time if there is no trigger.
+        """
+        instrument, before = self._instrument, self._before
+        assert before is not None
+        begin = quiet_since = time.monotonic()
+        ended_at, triggers = math.inf, -1
+        plan = instrument.engine.plan
+        patience = instrument.settings.trigger.auto_timeout_s + plan.duration + max(0.0, plan.delay_s)
+        while True:
+            now, pending = time.monotonic(), instrument.pending
+            result = instrument.completed_since(before)
+            # A forced trigger may be late and start another acquisition, which has to end as well.
+            if result is not None and not (self._forced and pending):
+                self._before = None
+                done, wanted = _records(result)
+                if done < wanted and not self._forced:
+                    raise AcquisitionEnded(f"The acquisition was stopped after {done} of {wanted} records.")
+                return result
+            # The report of the end takes a moment.
+            ended_at = math.inf if pending else min(ended_at, now)
+            if now - ended_at > 0.05:
+                self._before = None
+                raise self._ended()
+            if cancelled() or now - begin >= timeout:
+                raise TimeoutError(self._too_late(timeout))
+            if automatic and not self._forced:
+                statistics = instrument.engine.statistics
+                if statistics.triggers != triggers:  # its record may not be complete yet
+                    triggers, quiet_since = statistics.triggers, now
+                nothing = not statistics.averages and not statistics.segment
+                if nothing and now - quiet_since >= patience + statistics.backlog_s:
+                    self.force()
+            self._pause()
+
+    def _ended(self) -> Exception:
+        """Why the acquisition is over although there is no record."""
+        instrument = self._instrument
+        if instrument.state is T.RunState.ERROR and self._problem is not None:
+            return self._problem
+        if instrument.device is None:
+            return AcquisitionEnded("The oscilloscope was disconnected before there was a record.")
+        if instrument.running:
+            return AcquisitionEnded(
+                "The scope was switched to continuous running before there was a trigger."
+            )
+        return AcquisitionEnded("The acquisition was stopped before there was a trigger.")
+
+    def _too_late(self, timeout: float) -> str:
+        instrument = self._instrument
+        if instrument.reconnecting:
+            return f"The oscilloscope was unplugged and did not come back within {timeout:g} s."
+        statistics, duration = instrument.engine.statistics, instrument.engine.plan.duration
+        if done := statistics.segment or statistics.averages:
+            return f"There were only {done} records within {timeout:g} s, not enough. Allow more time."
+        if duration >= timeout:
+            return f"One record takes {duration:.3g} s, more than the {timeout:g} s allowed. Allow more time."
+        return f"There was no trigger within {timeout:g} s."
+
+
+def _records(result: AnalysisResult) -> tuple[int, int]:
+    """How many triggers an acquisition has recorded, and how many make it complete."""
+    frame, wanted = result.frame, result.settings.acquisition
+    if not frame.triggered:  # roll mode, or a forced record, which ends an acquisition at once
+        return 1, 1
+    if frame.segments > 1:
+        return frame.segment + 1, frame.segments
+    if wanted.mode in (T.AcqMode.AVERAGE, T.AcqMode.ETS):
+        return frame.averages, wanted.average_count
+    if wanted.mode is T.AcqMode.ENVELOPE and wanted.envelope_count:  # 0 = no limit
+        return frame.averages, wanted.envelope_count
+    return 1, 1
 
 
 def _same_analysis(a: T.ScopeSettings, b: T.ScopeSettings) -> bool:
-    """Do both settings lead to the same result?  Display and cursors change nothing in it."""
-    return a is b or all(
-        getattr(a, name) == getattr(b, name)
-        for name in a.__dataclass_fields__
-        if name not in ("display", "cursors")
-    )
+    """Do both settings lead to the same result?"""
+    return a is b or _what_matters(a) == _what_matters(b)
+
+
+def _what_matters(s: T.ScopeSettings) -> list[Any]:
+    """The settings that a result depends on.  What only moves the view counts if it is measured."""
+    timebase, gate = replace(s.timebase, view_offset_s=0.0), s.analysis.gate
+    if gate != "zoom":
+        timebase = replace(timebase, zoom_enabled=False, zoom_center=0.0, zoom_seconds_per_div=0.0)
+    others = ("display", "timebase", *(() if gate == "cursors" else ("cursors",)))
+    return [timebase, *(getattr(s, name) for name in s.__dataclass_fields__ if name not in others)]
 
 
 # --------------------------------------------------------------------------------------
@@ -527,24 +692,189 @@ def _same_analysis(a: T.ScopeSettings, b: T.ScopeSettings) -> bool:
 # --------------------------------------------------------------------------------------
 
 
-def coerce_setting(
-    instrument: Instrument, path: str, value: Any, number: Callable[[str, str], float] = parse_si
-) -> Any:
+#: Parses a number as text for a unit: :func:`parse_number` or :func:`~scopestudio.core.units.parse_si`.
+NumberParser = Callable[[str, str], float]
+
+
+def setting_changes(
+    instrument: Instrument, wanted: Mapping[str, Any], number: NumberParser = parse_si
+) -> dict[str, Any]:
+    """The changes for :meth:`Instrument.update_many` that lead to the ``wanted`` settings.
+
+    ``wanted`` has paths and values.  The path may be that of a group of settings; its value is a mapping
+    then, and what that leaves out stays as it is.  Lists of measurements and decoders, and the options,
+    lines and thresholds of a protocol, are replaced as a whole.  A new protocol begins with its defaults.
+
+    Raises KeyError for an unknown name and ValueError for a bad value, with a text for the user.
+    """
+    present = instrument.settings
+    new = copy.deepcopy(present)
+    for path in sorted(wanted, key=lambda path: not path.endswith(".protocol")):  # the others depend on it
+        value = wanted[path]
+        if path.endswith(".protocol"):
+            path = path.removesuffix(".protocol")
+            value = {"protocol": value}
+        _put(new, path, _coerce(new, path, value, number))
+    return dict(_differences(present, new))
+
+
+def coerce_setting(instrument: Instrument, path: str, value: Any, number: NumberParser = parse_si) -> Any:
     """``value``, which may be text or JSON data, as the type that the setting ``path`` has.
 
     Checks the limits that the matching SCPI command has.  Raises KeyError for an unknown path and
     ValueError with a text for the user for a bad value.  ``number(text, unit)`` parses numbers.
     """
-    kind = _kind_of(path)
+    return _coerce(instrument.settings, path, value, number)
+
+
+def _find(settings: Any, path: str) -> Any:
+    """The setting or group at ``path``.  Raises KeyError."""
+    return functools.reduce(_step_into, path.split("."), settings) if path else settings
+
+
+def _step_into(target: Any, part: str) -> Any:
+    if isinstance(target, dict):
+        return target[part]
+    if isinstance(target, list) and part.isdecimal() and int(part) < len(target):
+        return target[int(part)]
+    if part in getattr(target, "__dataclass_fields__", ()):
+        return getattr(target, part)
+    raise KeyError(part)
+
+
+def _put(settings: T.ScopeSettings, path: str, value: Any) -> None:
+    parent, _, name = path.rpartition(".")
+    owner = _find(settings, parent)
+    if isinstance(owner, dict):
+        owner[name] = value
+    elif isinstance(owner, list):
+        owner[int(name)] = value
+    else:
+        setattr(owner, name, value)
+
+
+def _differences(old: Any, new: Any, path: str = "") -> Iterator[tuple[str, Any]]:
+    """Path and new value of every setting in which two groups differ."""
+    if is_dataclass(old):
+        for name in old.__dataclass_fields__:
+            yield from _differences(
+                getattr(old, name), getattr(new, name), f"{path}.{name}" if path else name
+            )
+    elif path in _FIXED_LISTS:
+        for index, (one, other) in enumerate(zip(old, new, strict=True)):
+            yield from _differences(one, other, f"{path}.{index}")
+    elif old != new:
+        yield path, new
+
+
+#: These always have the same number of entries, so every entry has a path.
+_FIXED_LISTS = ("math", "references")
+_FREE_LISTS = {"measurements": T.MeasurementRequest, "decoders": T.DecoderSettings}
+
+
+def _coerce(settings: T.ScopeSettings, path: str, value: Any, number: NumberParser) -> Any:
+    parent, _, name = path.rpartition(".")
+    owner = None
     try:
-        old = instrument.get(path)
+        owner = _find(settings, parent)
+        old = None if isinstance(owner, dict) else _step_into(owner, name)
     except KeyError:
-        parent = path.rpartition(".")[0]
-        if parent and isinstance(instrument.get(parent), dict):
-            return _loose(value)
         raise KeyError(f"There is no setting {path!r}.") from None
+    if isinstance(owner, dict):
+        protocol = _find(settings, parent.rpartition(".")[0]).protocol
+        return _entry(protocol, parent, name, value, number)
+    if isinstance(value, str) and (is_dataclass(old) or isinstance(old, (list, dict))):
+        try:
+            value = json.loads(value)
+        except (ValueError, RecursionError) as error:
+            raise ValueError(f"{path} needs JSON: {error}.") from None
+    return _checked(owner, path, old, value, number)
+
+
+def _checked(owner: Any, path: str, old: Any, value: Any, number: NumberParser) -> Any:
+    """``value`` for the setting ``path`` of the group ``owner``, which is ``old`` now."""
+    if is_dataclass(old):
+        return _checked_group(path, old, value, number)
+    if isinstance(old, list):
+        return _checked_list(path, old, value, number)
+    if isinstance(old, dict):
+        entries = _object(path, value)
+        return {str(k): _entry(owner.protocol, path, str(k), v, number) for k, v in entries.items()}
+    kind = _kind_of(path)
+    if path == "trigger.serial.event":
+        kind = Name(DECODERS[owner.protocol].trigger_events) if owner.protocol in DECODERS else None
+    return _single(old, kind, path, value, number)
+
+
+def _object(path: str, value: Any) -> Mapping[str, Any]:
+    if not isinstance(value, Mapping):
+        raise ValueError(f"{path} must be an object with names and values.")
+    return value
+
+
+def _checked_group(path: str, old: Any, value: Any, number: NumberParser) -> Any:
+    """A copy of the group ``old`` with the settings that ``value`` names."""
+    value = _object(path, value)
+    for name in value:
+        if name not in old.__dataclass_fields__:
+            raise KeyError(f"There is no setting '{path}.{name}'.")
+    if "protocol" in value:
+        protocol = _checked(old, f"{path}.protocol", old.protocol, value["protocol"], number)
+        old = old if protocol == old.protocol else _fresh(old, protocol)
+    changes = {
+        name: _checked(old, f"{path}.{name}", getattr(old, name), entry, number)
+        for name, entry in value.items()
+    }
+    return replace(old, **changes)
+
+
+def _fresh(old: Any, protocol: str) -> Any:
+    """Options, lines and events belong to a protocol, so another one starts with its defaults."""
+    if isinstance(old, T.SerialTriggerSettings):
+        events = DECODERS[protocol].trigger_events
+        return T.SerialTriggerSettings(protocol=protocol, event=next(iter(events), "data"))
+    return T.DecoderSettings(protocol=protocol, enabled=old.enabled)
+
+
+def _checked_list(path: str, old: list, value: Any, number: NumberParser) -> list:
+    if not isinstance(value, (list, tuple)):
+        raise ValueError(f"{path} must be a list.")
+    if path in _FIXED_LISTS:
+        if len(value) > len(old):
+            raise ValueError(f"{path} has only {len(old)} entries.")
+        new = [_checked(None, f"{path}.{k}", old[k], entry, number) for k, entry in enumerate(value)]
+        return new + old[len(new) :]
+    if path == "decoders" and len(value) > MAX_DECODERS:
+        raise ValueError(f"There can be {MAX_DECODERS} decoders at most.")
+    if path in _FREE_LISTS:
+        item = _FREE_LISTS[path]
+        return [_checked(None, f"{path}.{k}", item(), entry, number) for k, entry in enumerate(value)]
+    kind = _kinds()[f"{path}.*"]
+    return list(dict.fromkeys(_single("", kind, f"{path}.{k}", v, number) for k, v in enumerate(value)))
+
+
+def _entry(protocol: str, path: str, key: str, value: Any, number: NumberParser) -> Any:
+    """Value of ``key`` in the options, lines (``sources``) or thresholds of a protocol."""
+    table, general = path.rpartition(".")[2], _general(path)
+    if table == "options":
+        try:
+            return decoder_options(protocol, {key: value}, number)[key]
+        except (ValueError, ScpiError) as error:
+            raise ValueError(f"{path}: {error}") from None
+    if table == "sources":
+        known = [line.key for line in DECODERS[protocol].lines] if protocol in DECODERS else []
+        if key not in known:
+            raise KeyError(f"There is no setting '{path}.{key}'. Lines of {protocol}: {', '.join(known)}.")
+        return _single("", _kinds()[f"{general}.*"], f"{path}.{key}", value, number)
+    if key not in SOURCES:
+        raise KeyError(f"There is no setting '{path}.{key}'. The names are {', '.join(SOURCES)}.")
+    return _single(0.0, _kinds()[f"{general}.*"], f"{path}.{key}", value, number)
+
+
+def _single(old: Any, kind: Kind | None, path: str, value: Any, number: NumberParser) -> Any:
+    """``value`` as a text, number, switch or choice, like ``old``, within the limits of ``kind``."""
     try:
-        new = _convert(old, _type_of(path), kind, path, value, number)
+        new = _convert(old, kind, path, value, number)
         if kind is not None:
             kind.check(new)
     except ScpiError as error:
@@ -552,46 +882,37 @@ def coerce_setting(
     return new
 
 
-def _convert(old: Any, hint: Any, kind: Kind | None, path: str, value: Any, number: Callable) -> Any:
+def _convert(old: Any, kind: Kind | None, path: str, value: Any, number: NumberParser) -> Any:
     if isinstance(old, str) and not isinstance(old, enum.Enum):
+        if isinstance(value, bool) or not isinstance(value, (str, int, float)):
+            raise ValueError(f"{path} must be a text.")
         return _word(kind, path, str(value))
     if isinstance(value, str):
-        return _from_text(old, hint, kind, path, value, number)
+        return _from_text(old, kind, path, value, number)
     if isinstance(old, enum.Enum):
         try:
             return type(old)(value)
         except ValueError:
             raise ValueError(f"{path} must be one of {', '.join(type(old))}.") from None
-    if is_dataclass(old) and isinstance(value, Mapping):
-        return T.from_dict(type(old), {**T.to_dict(old), **value})
     if isinstance(old, bool):
         if value not in (True, False):
             raise ValueError(f"{path} must be on or off.")
         return bool(value)
-    if isinstance(old, (int, float)):
-        try:
-            result = float(value)
-        except (TypeError, ValueError, OverflowError):
-            raise ValueError(f"{path} must be a number.") from None
-        if not math.isfinite(result) or (isinstance(old, int) and result != int(result)):
-            raise ValueError(f"{path} must be a {'whole ' if isinstance(old, int) else ''}number.")
-        return int(result) if isinstance(old, int) else result
-    if isinstance(old, list):
-        if not isinstance(value, (list, tuple)):
-            raise ValueError(f"{path} must be a list.")
-        (item,) = typing.get_args(hint) or (Any,)
-        if is_dataclass(item):
-            return [T.from_dict(item, dict(v)) if isinstance(v, Mapping) else v for v in value]
-        return list(value)
-    if isinstance(old, dict) and not isinstance(value, Mapping):
-        raise ValueError(f"{path} must be an object with names and values.")
-    return value
+    if isinstance(old, int) and isinstance(value, int) and not isinstance(value, bool):
+        return value  # exact, also beyond 2**53
+    try:
+        result = math.nan if isinstance(value, bool) else float(value)
+    except (TypeError, ValueError, OverflowError):
+        result = math.nan
+    if not math.isfinite(result) or (isinstance(old, int) and result != int(result)):
+        raise ValueError(f"{path} must be a {'whole ' if isinstance(old, int) else ''}number.")
+    return int(result) if isinstance(old, int) else result
 
 
 def _word(kind: Kind | None, path: str, text: str) -> str:
     """A text setting; if it has a fixed set of values, their names in SCPI are accepted too."""
     if not isinstance(kind, (Words, Name)):
-        return text
+        return kind.parse(Param(text)) if isinstance(kind, Source) else text
     known = kind.values if isinstance(kind, Words) else kind.names
     if text in known:
         return text
@@ -601,7 +922,7 @@ def _word(kind: Kind | None, path: str, text: str) -> str:
         raise ValueError(f"{path} must be one of {', '.join(map(str, dict.fromkeys(known)))}.") from None
 
 
-def _from_text(old: Any, hint: Any, kind: Kind | None, path: str, text: str, number: Callable) -> Any:
+def _from_text(old: Any, kind: Kind | None, path: str, text: str, number: NumberParser) -> Any:
     if isinstance(old, enum.Enum):
         with contextlib.suppress(ScpiError):
             if isinstance(kind, Words):
@@ -612,48 +933,19 @@ def _from_text(old: Any, hint: Any, kind: Kind | None, path: str, text: str, num
         raise ValueError(f"{path} must be one of {', '.join(type(old))}.")
     if isinstance(old, bool):
         return Switch().parse(Param(text))
-    if isinstance(old, (int, float)):
-        if isinstance(kind, Number) and kind.words is not None:
-            with contextlib.suppress(ScpiError):
-                return kind.words.parse(Param(text))
-        if isinstance(old, int) and text.strip().isdecimal():
-            return int(text)
-        try:
-            value = _tidy(number(text, kind.unit if isinstance(kind, Number) else ""))
-        except ValueError:
-            raise ValueError(f"{path}: {text!r} is not a number.") from None
-        return _convert(old, hint, kind, path, value, number)
+    if isinstance(kind, Number) and kind.words is not None:
+        with contextlib.suppress(ScpiError):
+            return kind.words.parse(Param(text))
+    if isinstance(old, int) and text.strip().isdecimal():
+        return int(text)
     try:
-        data = json.loads(text)
-    except json.JSONDecodeError as error:
-        raise ValueError(f"{path} needs JSON: {error}.") from None
-    if isinstance(data, str):
-        raise ValueError(f"{path} must not be a text.")
-    return _convert(old, hint, kind, path, data, number)
+        value = _tidy(number(text, kind.unit if isinstance(kind, Number) else ""))
+    except ValueError:
+        raise ValueError(f"{path}: {text!r} is not a number.") from None
+    return _convert(old, kind, path, value, number)
 
 
-def _loose(value: Any) -> Any:
-    """An entry of a free dictionary, e.g. a decoder option: JSON if it looks like it, else text."""
-    if not isinstance(value, str):
-        return value
-    try:
-        return json.loads(value)
-    except json.JSONDecodeError:
-        return value
-
-
-def _type_of(path: str) -> Any:
-    """Type annotation of a setting; Any below free dictionaries."""
-    hint: Any = T.ScopeSettings
-    for part in path.split("."):
-        if is_dataclass(hint):
-            hint = typing.get_type_hints(hint).get(part, Any)
-        else:
-            hint = (typing.get_args(hint) or (Any,))[-1]
-    return hint
-
-
-def option_value(option: Option, text: Any, number: Callable[[str, str], float] = parse_si) -> Any:
+def option_value(option: Option, text: Any, number: NumberParser = parse_si) -> Any:
     """``text`` as a value for a decoder option.  Raises ValueError with a text for the user."""
     if option.choices:
         for choice in option.choices:
@@ -665,9 +957,14 @@ def option_value(option: Option, text: Any, number: Callable[[str, str], float] 
             return Switch().parse(Param(str(text)))
         except ScpiError:
             raise ValueError(f"{option.key} must be on or off.") from None
+    if not isinstance(text, (str, int, float)):
+        raise ValueError(f"{option.key} must be a number or a text.")
     if not isinstance(option.default, (int, float)):
         return str(text)
-    value = number(text, option.unit) if isinstance(text, str) else float(text)
+    try:
+        value = number(text, option.unit) if isinstance(text, str) else float(text)
+    except ValueError:
+        raise ValueError(f"{option.key}: {text!r} is not a number.") from None
     low = -math.inf if option.minimum is None else option.minimum
     high = math.inf if option.maximum is None else option.maximum
     if not low <= value <= high:
@@ -676,7 +973,7 @@ def option_value(option: Option, text: Any, number: Callable[[str, str], float] 
 
 
 def decoder_options(
-    protocol: str, options: Mapping[str, Any], number: Callable[[str, str], float] = parse_si
+    protocol: str, options: Mapping[str, Any], number: NumberParser = parse_si
 ) -> dict[str, Any]:
     """Checked options for ``protocol``.  Raises ValueError for unknown names and bad values."""
     if protocol not in DECODERS:
@@ -702,18 +999,22 @@ def annotation_dict(a: Annotation) -> dict[str, Any]:
     }
 
 
-def screen_range(settings: T.ScopeSettings) -> tuple[float, float]:
-    """First and last time on the screen."""
+def screen_range(instrument: Instrument) -> tuple[float, float]:
+    """First and last time on the screen, which shows the newest record."""
+    present = instrument.settings
+    settings = instrument.last.settings if instrument.last is not None else present
     span = settings.timebase.seconds_per_div * T.H_DIVS
-    return -span * settings.trigger.position, span * (1 - settings.trigger.position)
+    # Moving the screen does not make a new result.
+    start = present.timebase.view_offset_s - span * settings.trigger.position
+    return start, start + span
 
 
-def screen_part(trace: T.Trace, settings: T.ScopeSettings) -> T.Trace:
+def screen_part(trace: T.Trace, instrument: Instrument) -> T.Trace:
     """What the screen shows of a trace; all of it if that is nothing, e.g. for a waveform from a file.
 
     A stopped record holds everything that was in the memory, so its length depends on chance.
     """
-    part = trace.slice(*screen_range(settings))
+    part = trace.slice(*screen_range(instrument))
     return part if len(part.y) else trace
 
 
@@ -767,14 +1068,8 @@ def _limit(command: Command, n: int, p: Param) -> Any:
     """Value of MIN, MAX or DEF for a setting; raises ScpiError if ``p`` is none of them."""
     which = _LIMITS.parse(p)
     if which == "default":
-        default = T.ScopeSettings()
-        value = functools.reduce(_step_into, _path(command.path, n).split("."), default)
-        return value
+        return _find(T.ScopeSettings(), _path(command.path, n))
     return getattr(command.kind, which)
-
-
-def _step_into(target: Any, part: str) -> Any:
-    return target[int(part)] if isinstance(target, list) else getattr(target, part)
 
 
 def _path(template: str, n: int) -> str:
@@ -906,13 +1201,7 @@ _STATUS_WORDS = {
 
 
 def _serial_protocol(s: ScpiSession, n: int, p: list[Param]) -> None:
-    """Options and lines belong to a protocol, so a new one starts with its defaults."""
-    protocol = _PROTOCOL.parse(p[0])
-    if protocol == s.instrument.settings.trigger.serial.protocol:
-        return
-    events = DECODERS[protocol].trigger_events
-    fresh = T.SerialTriggerSettings(protocol=protocol, event=next(iter(events), "data"))
-    s.update({"trigger.serial": fresh})
+    _change(s, {"trigger.serial.protocol": _PROTOCOL.parse(p[0])})
 
 
 def _serial_event(s: ScpiSession, n: int, p: list[Param]) -> None:
@@ -1026,7 +1315,7 @@ def _measure_arguments(p: list[Param]) -> T.MeasurementRequest:
 
 def _measure(s: ScpiSession, n: int, p: list[Param]) -> float:
     request = _measure_arguments(p)
-    s.settle()
+    s.result()
     return s.instrument.measure(request.kind, request.source, request.source2)
 
 
@@ -1150,7 +1439,7 @@ def _mask_data_query(s: ScpiSession, n: int, p: list[Param]) -> bytes:
 
 
 def _create_mask(s: ScpiSession) -> None:
-    s.settle()
+    s.result()
     s.instrument.mask_from_current()
 
 
@@ -1258,7 +1547,7 @@ def _load_scenario(s: ScpiSession, n: int, p: list[Param]) -> None:
     name = Name(_scenarios(), "<name>").parse(p[0])
     if not hasattr(s.instrument.device, "load_scenario"):
         raise ScpiError(-241, "demo signals need the demo device")
-    s.instrument.load_scenario(name)
+    s.completion.start(lambda: s.instrument.load_scenario(name))
 
 
 def _connect(s: ScpiSession, n: int, p: list[Param]) -> None:
@@ -1304,22 +1593,20 @@ def _show_history(s: ScpiSession, n: int, p: list[Param]) -> None:
 def _all_settings(s: ScpiSession, n: int, p: list[Param]) -> None:
     try:
         data = json.loads(p[0].text)
-    except json.JSONDecodeError as error:
+    except (ValueError, RecursionError) as error:
         raise ScpiError(-224, f"no valid JSON: {error}") from None
     if not isinstance(data, dict):
         raise ScpiError(-224, "the settings must be a JSON object")
-    s.instrument.apply_settings(settings_from_json(_merge(T.to_dict(s.instrument.settings), data)))
+    _change(s, data)
 
 
-def _merge(base: Any, patch: Any) -> Any:
-    if isinstance(base, dict) and isinstance(patch, dict):
-        return base | {key: _merge(base.get(key), value) for key, value in patch.items()}
-    return patch
+def _change(s: ScpiSession, wanted: Mapping[str, Any]) -> None:
+    with s.lock:
+        s.update(setting_changes(s.instrument, wanted, parse_number))
 
 
 def _set_any(s: ScpiSession, n: int, p: list[Param]) -> None:
-    path = p[0].text.strip()
-    s.update({path: coerce_setting(s.instrument, path, p[1].text, parse_number)})
+    _change(s, {p[0].text.strip(): p[1].text})
 
 
 def _get_any(s: ScpiSession, n: int, p: list[Param]) -> Any:
@@ -1340,7 +1627,7 @@ def _reset(s: ScpiSession) -> None:
 
 
 def _autoset(s: ScpiSession) -> None:
-    if not s.instrument.autoset():
+    if not s.completion.start(s.instrument.autoset):
         raise ScpiError(-200, "no signal was found")
 
 
@@ -1382,10 +1669,11 @@ def _identity(s: ScpiSession, n: int, p: list[Param]) -> str:
 # Command table
 # --------------------------------------------------------------------------------------
 
-_POSITION = Number("div", -20, 20, name="div")
-_FILTER_CORNER = Number("Hz", 1e-3, 24e6, name="Hz")
+_POSITION = Number("div", -100, 100, name="div")
+_FILTER_CORNER = Number("Hz", 1e-3, 50e6, name="Hz")
 _POSITIVE_FREQUENCY = Number("Hz", 1e-3, 24e6, name="Hz")
 _LEVEL = Number("V", -1e6, 1e6, name="level")
+_CURSOR_LEVEL = Number("V", -1e12, 1e12, name="level")  # math traces may have any size
 _SECONDS = Number("s", 0, 1000, name="s")
 _PROTOCOL = Name(sorted(DECODERS), "<protocol>")
 _KIND = Name(MEASUREMENTS, "<kind>")
@@ -1402,7 +1690,7 @@ _COMMON = Group(
         action("*CLS", lambda s: s.clear_status(), "Empty the error queue and the event register."),
         Command("*OPC", "Set bit 0 of the event register when the pending acquisition is complete; the query answers 1 at that moment. `:SINGle;*OPC?` is how to wait for a trigger.", lambda s, n, p: s.request_opc(), lambda s, n, p: s.wait_complete(), returns="1"),
         action("*WAI", lambda s: s.wait_complete(), "Execute the following commands only when the pending acquisition is complete."),
-        action("*TRG", lambda s: s.instrument.force_trigger(), "Same as `:FORCe`."),
+        action("*TRG", lambda s: s.completion.force(), "Same as `:FORCe`."),
         query("*TST", _self_test, "Quick check of the analysis. `scopestudio-cli self-test` checks everything.", "0 = passed, 1 = failed"),
         query("*ESR", lambda s, n, p: s.read_events(), "Read and clear the event register: 1 operation complete, 4 query, 8 device, 16 execution, 32 command error, 128 power on.", "<n>"),
         Command("*ESE", "Mask of events that set bit 5 of the status byte.", lambda s, n, p: s.set_mask("event_mask", p), lambda s, n, p: s.event_mask, "<n>", returns="<n>", needs=(1, 1)),
@@ -1423,10 +1711,10 @@ _RUN = Group(
     "Run control",
     "",
     (
-        action("RUN", lambda s: s.instrument.run(), "Acquire continuously."),
+        action("RUN", lambda s: s.completion.run(), "Acquire continuously."),
         action("STOP", lambda s: s.completion.stop(), "Stop; the last record stays and can be read."),
         action("SINGle", lambda s: s.completion.single(), "Arm for one acquisition. Wait for it with `*OPC?`."),
-        action("{FORCe|TFORce|TRIGger:FORCe}", lambda s: s.instrument.force_trigger(), "Take a record now, without a trigger."),
+        action("{FORCe|TFORce|TRIGger:FORCe}", lambda s: s.completion.force(), "Take a record now, without a trigger."),
         action("{AUToscale|AUToset}", _autoset, "Find a set-up for the connected signals. Takes about half a second. Error -200 if there is no signal."),
         query("TRIGger:STATus", lambda s, n, p: _STATUS_WORDS[s.instrument.state], "What the instrument is doing: stopped, waiting for a trigger, triggered, running without trigger, rolling, no device, error.", "STOP|WAIT|TD|AUTO|ROLL|NODEV|ERROR"),
         query("STATus:OPERation:CONDition", lambda s, n, p: s.operation_condition, "Bit 3 (8): running. Bit 5 (32): waiting for a trigger.", "<n>"),
@@ -1441,7 +1729,7 @@ def _channel_settings() -> Iterator[Command]:
     yield setting("CHANnel<n>:POSition", "ch{n}.position_div", _POSITION, "Position of the zero line above the middle of the screen in divisions.", **n)  # fmt: skip
     yield Command("CHANnel<n>:OFFSet", "The same position in units of the channel.", _channel_offset, _channel_offset_query, "<units>", returns="<units>", needs=(1, 1), suffixes=2)  # fmt: skip
     yield setting("CHANnel<n>:COUPling", "ch{n}.coupling", Words({"DC": T.Coupling.DC, "AC": T.Coupling.AC, "GND": T.Coupling.GND}), "AC is done in software unless the unit has the AC modification.", **n)  # fmt: skip
-    yield setting("CHANnel<n>:PROBe", "ch{n}.probe", Number("", 1e-3, 1e5, name="factor"), "Attenuation of the probe, 10 for ×10.", **n)  # fmt: skip
+    yield setting("CHANnel<n>:PROBe", "ch{n}.probe", Number("", 1e-6, 1e6, name="factor"), "Attenuation of the probe, 10 for ×10.", **n)  # fmt: skip
     yield setting("CHANnel<n>:INVert", "ch{n}.invert", Switch(), "Turn the signal upside down.", **n)
     yield setting("CHANnel<n>:LABel", "ch{n}.label", Text(40), "Name shown at the trace.", **n)
     yield setting("CHANnel<n>:COLor", "ch{n}.color", Color(), "Colour of the trace, empty = colour of the theme.", **n)  # fmt: skip
@@ -1485,9 +1773,10 @@ _TIMEBASE = Group(
         setting("TIMebase:SRATe", "timebase.sample_rate", Number("S/s", 1, 48e6, words=_AUTO, name="S/s"), "Wanted sample rate; 0 = AUTO. `:ACQuire:SRATe?` tells the real one."),
         setting("TIMebase:POINts", "timebase.record_length", Integer(100, 16 * 1024 * 1024, "pts", words=_AUTO), "Wanted samples per channel; 0 = AUTO."),
         setting("TIMebase:ROLL", "timebase.roll", Words({"AUTO": "auto", "ON": "on", "OFF": "off"}), "Roll mode; AUTO rolls from 200 ms per division on."),
+        setting("TIMebase:VIEW", "timebase.view_offset_s", Number("s", -1e6, 1e6, name="s"), "How far the screen is moved along a stopped record; 0 = around the trigger. The next acquisition sets it back."),
         setting("TIMebase:ZOOM[:STATe]", "timebase.zoom_enabled", Switch(), "Zoom window."),
-        setting("TIMebase:ZOOM:CENTer", "timebase.zoom_center", Number("s", -1e5, 1e5, name="s"), "Middle of the zoom window relative to the trigger."),
-        setting("TIMebase:ZOOM:SCALe", "timebase.zoom_seconds_per_div", Number("s", 1e-10, 1000, name="s"), "Seconds per division of the zoom window."),
+        setting("TIMebase:ZOOM:CENTer", "timebase.zoom_center", Number("s", -1e6, 1e6, name="s"), "Middle of the zoom window relative to the trigger."),
+        setting("TIMebase:ZOOM:SCALe", "timebase.zoom_seconds_per_div", Number("s", 1e-12, 1000, name="s"), "Seconds per division of the zoom window."),
     ),
 )  # fmt: skip
 
@@ -1524,7 +1813,7 @@ _TRIGGER = Group(
         setting("TRIGger:TIME[:LOWer]", "trigger.time_min", _SECONDS, "Time limit; also the pause for timeout and Nth edge."),
         setting("TRIGger:TIME:UPPer", "trigger.time_max", _SECONDS, "Second time limit."),
         setting("TRIGger:WINDow:CROSsing", "trigger.window_enter", Words({"ENTer": True, "LEAVe": False}), "Window: trigger on entering or on leaving the range between the levels."),
-        setting("TRIGger:NEDGe:COUNt", "trigger.nth", Integer(1, 65535), "Nth edge after a pause."),
+        setting("TRIGger:NEDGe:COUNt", "trigger.nth", Integer(1, 1_000_000), "Nth edge after a pause."),
         setting("TRIGger:PATTern:CHANnel1", "trigger.pattern_ch1", _PATTERN, "High, low, don't care, rising or falling edge."),
         setting("TRIGger:PATTern:CHANnel2", "trigger.pattern_ch2", _PATTERN, "The same for channel 2."),
         setting("TRIGger:PATTern:LEVel1", "trigger.level_ch1", _LEVEL, "Logic level of channel 1 for the pattern."),
@@ -1642,7 +1931,7 @@ _MEASURE = Group(
 def _math_commands() -> Iterator[Command]:
     n = {"suffixes": 4}
     yield setting("MATH<n>[:DISPlay]", "math.{i}.enabled", Switch(), "Math trace on or off.", **n)
-    yield Command("MATH<n>:{EXPRession|DEFine}", 'What to compute, e.g. `"CH1 * CH2"`. Mistakes are reported at once.', _math_expression, lambda s, n, p: quote(s.instrument.get(f"math.{n - 1}.expression")), "<string>", returns="<string>", needs=(1, 1), suffixes=4, path="math.{i}.expression")  # fmt: skip
+    yield setting("MATH<n>:{EXPRession|DEFine}", "math.{i}.expression", Expression(2000), 'What to compute, e.g. `"CH1 * CH2"`. Mistakes are reported at once.', **n)  # fmt: skip
     yield setting("MATH<n>:SCALe", "math.{i}.units_per_div", Number("", 1e-15, 1e15, name="units"), "Units per division.", **n)  # fmt: skip
     yield setting("MATH<n>:POSition", "math.{i}.position_div", _POSITION, "Position of the zero line in divisions.", **n)  # fmt: skip
     yield setting(
@@ -1651,16 +1940,6 @@ def _math_commands() -> Iterator[Command]:
     yield setting("MATH<n>:LABel", "math.{i}.label", Text(40), "Name shown at the trace.", **n)
     yield setting("MATH<n>:COLor", "math.{i}.color", Color(), "Colour, empty = colour of the theme.", **n)
     yield query("MATH<n>:ERRor", lambda s, n, p: quote(s.result().errors.get(f"MATH{n}", "")), "Why there is no trace.", "<string>", suffixes=4)  # fmt: skip
-
-
-def _math_expression(s: ScpiSession, n: int, p: list[Param]) -> None:
-    from scopestudio.dsp.math_channels import validate
-
-    expression = Text(2000).parse(p[0])
-    problem = validate(expression)
-    if problem:
-        raise ScpiError(-224, problem)
-    s.update({f"math.{n - 1}.expression": expression})
 
 
 _MATH = Group(
@@ -1768,8 +2047,8 @@ _CURSOR = Group(
         setting("CURSor:SOURce", "cursors.source", Source(), "Trace of the voltage cursors."),
         setting("CURSor:X1", "cursors.t1", Number("s", -1e6, 1e6, name="s"), "First time cursor relative to the trigger."),
         setting("CURSor:X2", "cursors.t2", Number("s", -1e6, 1e6, name="s"), "Second time cursor."),
-        setting("CURSor:Y1", "cursors.y1", _LEVEL, "First level cursor."),
-        setting("CURSor:Y2", "cursors.y2", _LEVEL, "Second level cursor."),
+        setting("CURSor:Y1", "cursors.y1", _CURSOR_LEVEL, "First level cursor."),
+        setting("CURSor:Y2", "cursors.y2", _CURSOR_LEVEL, "Second level cursor."),
         query("CURSor:XDELta", _cursor_difference("t1", "t2"), "X2 - X1.", "<s>"),
         query("CURSor:YDELta", _cursor_difference("y1", "y2"), "Y2 - Y1.", "<units>"),
         query("CURSor:FREQuency", _cursor_difference("t1", "t2", True), "1 / (X2 - X1).", "<Hz>"),
@@ -1796,6 +2075,9 @@ _DISPLAY = Group(
         setting("DISPlay:XY[:STATe]", "display.xy_mode", Switch(), "XY mode."),
         setting("DISPlay:XY:XSOurce", "xy.x", Source(), "Horizontal trace of the XY mode."),
         setting("DISPlay:XY:YSOurce", "xy.y", Source(), "Vertical trace of the XY mode."),
+        setting("DISPlay:XY:COMPonent[:STATe]", "xy.component_test", Switch(), "Component test: the vertical trace is the voltage across a series resistor and is shown as a current."),
+        setting("DISPlay:XY:COMPonent:RESistance", "xy.series_ohm", Number("ohm", 1e-3, 1e9, name="ohm"), "Series resistor of the component test."),
+        setting("DISPlay:XY:COMPonent:CIRCuit", "xy.circuit", Words({"LOW": "low", "HIGH": "high", "DIRect": "direct"}), "Where the resistor sits: to ground, to the source, or the vertical trace is its voltage drop."),
         query("{HCOPy|DISPlay}:DATA", lambda s, n, p: s.screenshot_block(), "Picture of the screen. Needs the program window.", "<block with a PNG file>"),
     ),
 )  # fmt: skip
@@ -1809,7 +2091,7 @@ def _reference_commands() -> Iterator[Command]:
     yield setting("REFerence<n>[:DISPlay]", "references.{i}.visible", Switch(), "Show the reference.", **n)
     yield setting("REFerence<n>:SCALe", "references.{i}.units_per_div", Number("", 1e-15, 1e15, words=_AUTO, name="units"), "Units per division; 0 = AUTO = as recorded.", **n)  # fmt: skip
     yield setting("REFerence<n>:POSition", "references.{i}.position_div", _POSITION, "Position of the zero line in divisions.", **n)  # fmt: skip
-    yield setting("REFerence<n>:SKEW", "references.{i}.time_offset_s", Number("s", -1e5, 1e5, name="s"), "Shift in time.", **n)  # fmt: skip
+    yield setting("REFerence<n>:SKEW", "references.{i}.time_offset_s", Number("s", -1e6, 1e6, name="s"), "Shift in time.", **n)  # fmt: skip
     yield setting("REFerence<n>:LABel", "references.{i}.label", Text(40), "Name shown at the trace.", **n)
 
 
@@ -1822,13 +2104,17 @@ _ANALYSIS = Group(
         setting("POWer:VOLTage", "power.voltage", Source(), "Voltage trace."),
         setting("POWer:CURRent", "power.current", Source(), "Current trace."),
         setting("POWer:FREQuency", "power.frequency_hz", Number("Hz", 0.01, 1e6, words=_AUTO, name="Hz"), "Fundamental; 0 = AUTO. Set it for PWM-driven loads."),
-        setting("POWer:CLASs", "power.iec_class", Name(IEC_CLASSES), "Class of the IEC 61000-3-2 limits."),
+        setting("POWer:CLASs", "power.iec_class", Words({**{name: name for name in IEC_CLASSES}, "NONE": ""}), "Class of the IEC 61000-3-2 limits."),
         setting("POWer:RATed", "power.rated_power_w", Number("W", 0, 1e6, name="W"), "Rated power for class C and D."),
         setting("POWer:RDSon", "power.on_resistance_ohm", Number("ohm", 0, 1e6, name="ohm"), "On-resistance of a switch for its conduction loss."),
         query("POWer:DATA", _power, "Active, apparent and reactive power, power factor, harmonics and more.", "<JSON>"),
         setting("JITTer:SOURce", "jitter.source", Source(), "Trace to examine."),
         setting("JITTer:TYPE", "jitter.kind", Words({"TIE": "tie", "PERiod": "period", "CYCLe": "cycle", "HALF": "half", "EYE": "eye"}), "Time interval error, period, cycle to cycle, half period, eye diagram."),
         setting("JITTer:INTerval", "jitter.unit_interval_s", Number("s", 1e-9, 1000, words=_AUTO, name="s"), "Unit interval; 0 = AUTO = from the edges."),
+        setting("JITTer:LOOP", "jitter.loop_hz", Number("Hz", 1e-3, 1e6, words={"OFF": 0.0}, name="Hz"), "Loop bandwidth of the ideal clock; it follows slower changes. 0 = OFF = constant frequency."),
+        setting("JITTer:EYE:MASK[:STATe]", "jitter.eye_mask", Switch(), "Count the samples inside a hexagon in the middle of the eye."),
+        setting("JITTer:EYE:MASK:WIDTh", "jitter.eye_mask_width", Number("%", 0.05, 1, factor=100, name="percent"), "Width of the hexagon in percent of the unit interval."),
+        setting("JITTer:EYE:MASK:HEIGht", "jitter.eye_mask_height", Number("%", 0.05, 1, factor=100, name="percent"), "Height of the hexagon in percent of the amplitude."),
         query("JITTer:DATA", _jitter, "Mean, RMS and peak-to-peak jitter, or the figures of the eye.", "<JSON>"),
         setting("BODE:REFerence", "bode.reference", Source(), "Input of the device under test."),
         setting("BODE:OUTPut", "bode.output", Source(), "Output of the device under test."),
@@ -1882,8 +2168,8 @@ _SYSTEM = Group(
         query("SYSTem:VERSion", lambda s, n, p: "1999.0", "Version of the SCPI rules.", "1999.0"),
         query("SYSTem:HELP:HEADers", lambda s, n, p: block(header_list().encode()), "All commands.", "<block with one header per line>"),
         action("SYSTem:PRESet", _reset, "Same as `*RST`."),
-        Command("SYSTem:SETTings", "All settings, or a part of them, as JSON. What is left out stays as it is.", _all_settings, lambda s, n, p: dump_json(s.instrument.settings).encode(), "<JSON string or block>", returns="<JSON>", needs=(1, 1)),
-        Command("SETTing", "Any setting by its path, for what has no command of its own, e.g. `SETTing \"trigger.level\",1.5`. The paths are those of the script API. Without path the query returns everything.", _set_any, _get_any, '"<path>",<value>', '["<path>"]', "<value> or <JSON>", (2, 2), (0, 1)),
+        Command("SYSTem:SETTings", "All settings, or a part of them, as JSON, e.g. `'{\"trigger\": {\"level\": 1.5}}'`. What is left out stays as it is; a list of measurements or decoders and the options of a protocol are replaced as a whole. If a name or a value is wrong, nothing is changed and the error queue says what it is.", _all_settings, lambda s, n, p: dump_json(s.instrument.settings).encode(), "<JSON string or block>", returns="<JSON>", needs=(1, 1)),
+        Command("SETTing", "Any setting by its path, for what has no command of its own, e.g. `SETTing \"trigger.level\",1.5`. The paths are those of the script API; that of a group takes JSON as above. Without path the query returns everything.", _set_any, _get_any, '"<path>",<value>', '["<path>"]', "<value> or <JSON>", (2, 2), (0, 1)),
         Command("PRESet:LOAD", "Apply a preset.", _load_preset, None, "<name>", needs=(1, 1)),
         Command("PRESet:SAVE", "Store the present settings as a preset; replaces one of the same name.", _save_preset, None, "<name>", needs=(1, 1)),
         query("PRESet:CATalog", _preset_names, "All presets.", "<string>,..."),
@@ -1971,16 +2257,30 @@ def find_command(header: str) -> tuple[Command, int]:
 
 @functools.cache
 def _kinds() -> dict[str, Kind]:
-    return {c.path: c.kind for c in all_commands() if c.path and c.kind}
+    """Limits and names of the settings by general path.  ``.*`` stands for every entry of a table."""
+    line = Source(empty=True)
+    return {c.path: c.kind for c in all_commands() if c.path and c.kind} | {
+        "ch{n}.volts_per_div": Number("V", T.VOLTS_PER_DIV[0], T.VOLTS_PER_DIV[-1]),
+        "measurements.{i}.kind": _KIND,
+        "measurements.{i}.source": Source(),
+        "measurements.{i}.source2": Source(empty=True),
+        "decoders.{i}.protocol": _PROTOCOL,
+        "decoders.{i}.sources.*": line,
+        "decoders.{i}.thresholds.*": _LEVEL,
+        "trigger.serial.sources.*": line,
+        "trigger.serial.thresholds.*": _LEVEL,
+        "spectrum.sources.*": Source(),
+    }
+
+
+def _general(path: str) -> str:
+    """``ch2.probe`` -> ``ch{n}.probe``, ``math.0.unit`` -> ``math.{i}.unit``"""
+    return re.sub(r"\.\d+\.", ".{i}.", re.sub(r"^ch\d\.", "ch{n}.", path))
 
 
 def _kind_of(path: str) -> Kind | None:
-    """Limits and names of the setting ``path``, None if no command describes them."""
-    general = re.sub(r"^ch\d\.", "ch{n}.", path)
-    general = re.sub(r"\.\d+\.", ".{i}.", general)
-    if general == "ch{n}.volts_per_div":
-        return Number("V", T.VOLTS_PER_DIV[0], T.VOLTS_PER_DIV[-1])
-    return _kinds().get(general)
+    """Limits and names of the setting ``path``, None if nothing describes them."""
+    return _kinds().get(_general(path))
 
 
 def settings_table() -> list[dict[str, str]]:
@@ -2007,7 +2307,8 @@ def _allowed(kind: Kind | None, default: Any) -> str:
     if isinstance(default, bool) and not isinstance(kind, Words):
         return "on, off"
     if isinstance(kind, Words):
-        return ", ".join(json.dumps(v) if isinstance(v, bool) else str(v) for v in dict.fromkeys(kind.values))
+        values = dict.fromkeys(kind.values)
+        return ", ".join(json.dumps(v) if isinstance(v, bool) else str(v) or "empty" for v in values)
     if isinstance(kind, (Name, Source)):
         return ", ".join(kind.names)
     if isinstance(kind, Number):
@@ -2154,8 +2455,14 @@ class ScpiSession:
         *,
         lock: threading.RLock | None = None,
         cancelled: Callable[[], bool] = lambda: False,
+        interrupted: Callable[[float], bool] = lambda since: False,
     ) -> None:
-        """``lock`` makes changes of lists safe between sessions; ``cancelled`` ends ``*OPC?``."""
+        """``lock`` makes changes of lists safe between sessions.
+
+        Both functions end ``*OPC?`` and ``*WAI``: ``cancelled()`` when the client has gone, and
+        ``interrupted(since)`` when it does not want to wait any longer, which it does since the time
+        ``since`` (:func:`time.monotonic`).
+        """
         self.instrument = instrument
         self.completion = Completion(instrument)
         self.lock = lock or threading.RLock()
@@ -2166,6 +2473,7 @@ class ScpiSession:
         self.wave = WaveSelection()
         self._screenshot = screenshot
         self._cancelled = cancelled
+        self._interrupted = interrupted
         self._opc_requested = False
         self._unsubscribe = instrument.subscribe("error", self._device_error)
 
@@ -2289,9 +2597,12 @@ class ScpiSession:
             self.events |= 1
 
     def wait_complete(self) -> int:
-        if not self.completion.wait(cancelled=self._cancelled):
+        since = time.monotonic()
+        if self.completion.wait(cancelled=lambda: self._cancelled() or self._interrupted(since)):
+            return 1
+        if self._cancelled():
             raise ScpiError(-200, "the connection ended before the acquisition")
-        return 1
+        raise ScpiError(-410, "another message came while the acquisition was still waited for")
 
     def read_events(self) -> int:
         self._check_opc()
@@ -2359,7 +2670,7 @@ class ScpiSession:
         """The selected samples.  Their scale depends on the whole range, not on start and stop."""
         trace, wave = self.trace(self.wave.source), self.wave
         if wave.range == "screen":
-            trace = screen_part(trace, self.instrument.last.settings)
+            trace = screen_part(trace, self.instrument)
         y = getattr(trace, wave.part)
         if y is None:
             raise ScpiError(-230, f"{wave.source} has no envelope, use peak detect or envelope mode")
@@ -2595,36 +2906,27 @@ class ScpiServer:
         connection.settimeout(None)
         connection.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
         connection.setsockopt(socket.SOL_SOCKET, socket.SO_KEEPALIVE, 1)
-        ended_at: list[float] = []
-
-        def cancelled() -> bool:
-            if _has_ended(connection) and not ended_at:
-                ended_at.append(time.monotonic())
-            return self._closing.is_set() or (
-                bool(ended_at) and time.monotonic() - ended_at[0] > self.LINGER_S
-            )
-
+        inbox = _Inbox(connection)
         session = ScpiSession(
             self._instrument,
             self._screenshot,
             lock=self._list_lock,
-            cancelled=cancelled,
+            cancelled=lambda: self._closing.is_set() or inbox.silence() > self.LINGER_S,
+            interrupted=inbox.is_overtaken,
         )
-        reader = MessageReader()
         try:
-            while not self._closing.is_set():
-                data = connection.recv(65536)
-                if not data:
+            while not self._closing.is_set() and inbox.fetch():
+                message = inbox.current.text
+                if message is None:
+                    session.add_error(ScpiError(-363, f"more than {MAX_MESSAGE} bytes without line feed"))
+                    continue
+                if _HTTP.match(message):
+                    # A web page tries to reach local services through the user's browser.
+                    log.warning("SCPI: closed a connection that speaks HTTP")
                     return
-                for message in reader.feed(data):
-                    if message is None:
-                        session.add_error(ScpiError(-363, f"more than {MAX_MESSAGE} bytes without line feed"))
-                    elif _HTTP.match(message):
-                        # A web page tries to reach local services through the user's browser.
-                        log.warning("SCPI: closed a connection that speaks HTTP")
-                        return
-                    elif answer := session.execute(message):
-                        connection.sendall(answer + b"\n")
+                answer = session.execute(message)
+                if answer and not inbox.current.abandoned:
+                    connection.sendall(answer + b"\n")
         except OSError as error:
             log.debug("SCPI connection ended: %s", error)
         finally:
@@ -2634,19 +2936,116 @@ class ScpiServer:
             _shut(connection)
 
 
+@dataclass
+class _Message:
+    text: bytes | None  # None for one that was too long
+    arrival: float
+    abandoned: bool = False  # the client has gone on without waiting for the answer
+
+    @property
+    def headers(self) -> list[str]:
+        """Headers of the commands, with ``?`` for queries."""
+        try:
+            units = _split((self.text or b"").decode("latin-1"), ";")
+        except ScpiError:
+            return []
+        return [match[1] + match[2] for match in map(_HEADER.match, units) if match]
+
+    @property
+    def is_query(self) -> bool:
+        return any(header.endswith("?") for header in self.headers)
+
+    @property
+    def is_urgent(self) -> bool:
+        """Does it end an acquisition or begin a new conversation?"""
+        return any(header.lstrip(":").upper() in _urgent_headers() for header in self.headers)
+
+
+@functools.cache
+def _urgent_headers() -> frozenset[str]:
+    commands = ("*CLS", "*RST", "*TRG", "STOP", "SYSTem:PRESet", "{FORCe|TFORce|TRIGger:FORCe}")
+    return frozenset(spelling for header in commands for spelling in _spellings(header))
+
+
+class _Inbox:
+    """The messages of one client.  They are also received while an earlier one is being executed.
+
+    Programs may send several messages without waiting for answers, and expect all of them to be executed
+    in order.  But a program that has asked something and sends the next message much later has given up
+    waiting for the answer, so ``*OPC?`` must not keep it from being heard.
+    """
+
+    #: Seconds after which a message has not been sent together with the one that is being executed.
+    TOGETHER_S = 0.5
+    #: Bytes to keep for a client that sends faster than its messages can be executed.
+    LONGEST = 4 * MAX_MESSAGE
+
+    def __init__(self, connection: socket.socket) -> None:
+        self._connection = connection
+        self._reader = MessageReader()
+        self._waiting: deque[_Message] = deque()
+        self._size = 0  # bytes in it
+        self._ended_at = math.inf  # when the client has said that it will send nothing more
+        self.current = _Message(b"", 0.0)
+
+    def fetch(self) -> bool:
+        """Wait for the next message and make it the current one.  False if there will be none."""
+        while not self._waiting:
+            if self._ended_at < math.inf:
+                return False
+            self._receive()
+        self.current = self._waiting.popleft()
+        self._size -= len(self.current.text or b"")
+        return True
+
+    def _receive(self) -> None:
+        data = self._connection.recv(65536)
+        now = time.monotonic()
+        if not data:
+            self._ended_at = now
+        for text in self._reader.feed(data):
+            self._waiting.append(_Message(text, now))
+            self._size += len(text or b"")
+
+    def _poll(self) -> None:
+        """Take what has arrived, without waiting."""
+        with contextlib.suppress(OSError, ValueError):
+            while (
+                self._ended_at == math.inf
+                and self._size < self.LONGEST
+                and select.select([self._connection], [], [], 0)[0]
+            ):
+                self._receive()
+            return
+        self._ended_at = min(self._ended_at, time.monotonic())  # the connection is broken
+
+    def silence(self) -> float:
+        """Seconds since the client has closed its side of the connection, 0 while it is open."""
+        self._poll()
+        return max(0.0, time.monotonic() - self._ended_at)
+
+    def is_overtaken(self, since: float) -> bool:
+        """Has the client gone on while the current message has been waiting since ``since``?
+
+        Then nobody will read the answer to it, nor to what was sent before the new message.
+        """
+        self._poll()
+        if self.current.abandoned:
+            return True
+        expected = self.current.is_query
+        for number, message in enumerate(self._waiting):
+            if message.arrival - since > self.TOGETHER_S and (expected or message.is_urgent):
+                for earlier in (self.current, *itertools.islice(self._waiting, number)):
+                    earlier.abandoned = True
+                return True
+            expected = expected or message.is_query
+        return False
+
+
 def _shut(connection: socket.socket) -> None:
     with contextlib.suppress(OSError):
         connection.shutdown(socket.SHUT_RDWR)
     connection.close()
-
-
-def _has_ended(connection: socket.socket) -> bool:
-    """Will the client send nothing more?  Commands sent ahead stay in the buffer."""
-    try:
-        readable, _, _ = select.select([connection], [], [], 0)
-        return bool(readable) and connection.recv(1, socket.MSG_PEEK) == b""
-    except (OSError, ValueError):
-        return True
 
 
 # --------------------------------------------------------------------------------------
@@ -2701,11 +3100,17 @@ More examples are in the folder `examples`: `bode_scpi.py` (plain sockets) and `
 * Strings are written in `"` or `'`; the same mark inside a string is doubled. Long texts can also be sent as a block
   (`#`, number of digits, number of bytes, bytes). Answers marked JSON are one line of JSON text.
 * Mistakes give no answer but an entry in the error queue. A query that fails sends nothing, so your program runs into
-  its timeout: ask `:SYSTem:ERRor?` then.
-* The scope runs on while commands are executed. After a change of settings, queries wait until the stopped record has
-  been computed again, or while running for the next record, but then no longer than a second. `:SINGle;*OPC?` waits
-  until a trigger has come and the record is analysed. If none may come, give your program a timeout, or ask
-  `:TRIGger:STATus?` from time to time instead and send `:FORCe` when you have waited long enough.
+  its timeout: ask `:SYSTem:ERRor?` then. This also happens when there is no record yet: send `:RUN` or `:SINGle;*OPC?`
+  before you measure.
+* The scope runs on while commands are executed. After `:RUN` or a change of settings, queries wait for the next record,
+  but no longer than a second, or, while stopped, until the record has been computed again.
+* `:SINGle;*OPC?` waits until a trigger has come and the record is analysed, however long that takes, also in the trigger
+  mode AUTO. If none may come, give your program a timeout. When it is over, send the next command: it ends the waiting,
+  `*OPC?` is not answered any more, and the error queue holds -410. The scope still waits for its trigger; `:FORCe` takes
+  a record without one, `:STOP` gives up. Or ask `:TRIGger:STATus?` from time to time instead of `*OPC?`.
+* Messages sent in one go are executed one after the other, and no answer is lost. Only a message that comes more than
+  {_Inbox.TOGETHER_S:g} s after the waiting has begun ends it. `*WAI` holds the following commands back until then; `:STOP`, `:FORCe`,
+  `*TRG`, `*CLS` and `*RST` get through.
 """
 
 _EXAMPLE = """\

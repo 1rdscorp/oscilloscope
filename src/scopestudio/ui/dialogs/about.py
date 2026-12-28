@@ -3,6 +3,8 @@
 
 from __future__ import annotations
 
+import importlib
+import logging
 import platform
 import sys
 from importlib import metadata
@@ -37,11 +39,36 @@ from scopestudio.ui.docks.common import bare_tabs
 from scopestudio.ui.files import open_path
 from scopestudio.ui.state import AppState
 
+log = logging.getLogger(__name__)
+
 PROJECT_URL = "https://github.com/1rdscorp/oscilloscope"
-_PACKAGES = ("numpy", "scipy", "pyqtgraph", "libusb1", "reportlab", "sounddevice")
+#: Name of the package -> name of its module
+_PACKAGES = {
+    "numpy": "numpy", "scipy": "scipy", "pyqtgraph": "pyqtgraph", "libusb1": "usb1", "reportlab": "reportlab",
+    "sounddevice": "sounddevice",
+}  # fmt: skip
+UNKNOWN = "version unknown"
 
 _LICENCE = f"""{APP_NAME} is free software: you can redistribute it and change it under the terms of the
 GNU General Public License, version 3 or (at your option) any later version. It comes without any warranty."""
+
+
+def component_versions() -> dict[str, str]:
+    """Versions of the libraries by package name; :data:`UNKNOWN` instead of leaving one out."""
+    return {package: _version(package, module) for package, module in _PACKAGES.items()}
+
+
+def _version(package: str, module: str) -> str:
+    try:
+        return metadata.version(package)
+    except metadata.PackageNotFoundError:
+        pass  # a packaged program does not always keep these data
+    try:
+        loaded = importlib.import_module(module)
+    except Exception as error:  # e.g. OSError: sounddevice without its library
+        log.warning("%s cannot be loaded: %s", package, error)
+        return "missing"
+    return str(getattr(loaded, "__version__", "") or UNKNOWN)
 
 
 def system_info(state: AppState) -> list[tuple[str, str]]:
@@ -52,11 +79,7 @@ def system_info(state: AppState) -> list[tuple[str, str]]:
     rows.append(("System", f"{platform.platform()}, {platform.machine()}"))
     rows.append(("Python", platform.python_version()))
     rows.append(("Qt / PySide6", f"{qVersion()} / {pyside_version}"))
-    for package in _PACKAGES:
-        try:
-            rows.append((package, metadata.version(package)))
-        except metadata.PackageNotFoundError:  # not every packaged build keeps the metadata
-            continue
+    rows += component_versions().items()
     rows.append(("libusb", str(getattr(default_backend(), "version", "")) or "not found"))
     for screen in QGuiApplication.screens():
         size = screen.size()

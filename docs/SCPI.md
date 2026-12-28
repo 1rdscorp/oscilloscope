@@ -45,11 +45,17 @@ More examples are in the folder `examples`: `bode_scpi.py` (plain sockets) and `
 * Strings are written in `"` or `'`; the same mark inside a string is doubled. Long texts can also be sent as a block
   (`#`, number of digits, number of bytes, bytes). Answers marked JSON are one line of JSON text.
 * Mistakes give no answer but an entry in the error queue. A query that fails sends nothing, so your program runs into
-  its timeout: ask `:SYSTem:ERRor?` then.
-* The scope runs on while commands are executed. After a change of settings, queries wait until the stopped record has
-  been computed again, or while running for the next record, but then no longer than a second. `:SINGle;*OPC?` waits
-  until a trigger has come and the record is analysed. If none may come, give your program a timeout, or ask
-  `:TRIGger:STATus?` from time to time instead and send `:FORCe` when you have waited long enough.
+  its timeout: ask `:SYSTem:ERRor?` then. This also happens when there is no record yet: send `:RUN` or `:SINGle;*OPC?`
+  before you measure.
+* The scope runs on while commands are executed. After `:RUN` or a change of settings, queries wait for the next record,
+  but no longer than a second, or, while stopped, until the record has been computed again.
+* `:SINGle;*OPC?` waits until a trigger has come and the record is analysed, however long that takes, also in the trigger
+  mode AUTO. If none may come, give your program a timeout. When it is over, send the next command: it ends the waiting,
+  `*OPC?` is not answered any more, and the error queue holds -410. The scope still waits for its trigger; `:FORCe` takes
+  a record without one, `:STOP` gives up. Or ask `:TRIGger:STATus?` from time to time instead of `*OPC?`.
+* Messages sent in one go are executed one after the other, and no answer is lost. Only a message that comes more than
+  0.5 s after the waiting has begun ends it. `*WAI` holds the following commands back until then; `:STOP`, `:FORCe`,
+  `*TRG`, `*CLS` and `*RST` get through.
 
 ## Common commands (IEEE 488.2)
 
@@ -91,10 +97,10 @@ Every connection has its own status registers and its own error queue.
 |---|---|---|
 | `:CHANnel<n>[:DISPlay] ON\|OFF`<br>`:CHANnel<n>[:DISPlay]?` | `1\|0` | Channel on or off. |
 | `:CHANnel<n>:SCALe <units>\|MIN\|MAX`<br>`:CHANnel<n>:SCALe? [MIN\|MAX\|DEF]` | `<units>` | Volts (or other units) per division at the probe tip. With a ×1 probe 5 mV to 5 V. |
-| `:CHANnel<n>:POSition <div>`<br>`:CHANnel<n>:POSition? [MIN\|MAX\|DEF]` | `<div>` | Position of the zero line above the middle of the screen in divisions. Range: -20 div to 20 div. |
+| `:CHANnel<n>:POSition <div>`<br>`:CHANnel<n>:POSition? [MIN\|MAX\|DEF]` | `<div>` | Position of the zero line above the middle of the screen in divisions. Range: -100 div to 100 div. |
 | `:CHANnel<n>:OFFSet <units>`<br>`:CHANnel<n>:OFFSet?` | `<units>` | The same position in units of the channel. |
 | `:CHANnel<n>:COUPling DC\|AC\|GND`<br>`:CHANnel<n>:COUPling?` | `DC\|AC\|GND` | AC is done in software unless the unit has the AC modification. |
-| `:CHANnel<n>:PROBe <factor>`<br>`:CHANnel<n>:PROBe? [MIN\|MAX\|DEF]` | `<factor>` | Attenuation of the probe, 10 for ×10. Range: 0.001 to 100000. |
+| `:CHANnel<n>:PROBe <factor>`<br>`:CHANnel<n>:PROBe? [MIN\|MAX\|DEF]` | `<factor>` | Attenuation of the probe, 10 for ×10. Range: 1e-06 to 1000000. |
 | `:CHANnel<n>:INVert ON\|OFF`<br>`:CHANnel<n>:INVert?` | `1\|0` | Turn the signal upside down. |
 | `:CHANnel<n>:LABel <string>`<br>`:CHANnel<n>:LABel?` | `<string>` | Name shown at the trace. |
 | `:CHANnel<n>:COLor "#RRGGBB"\|""`<br>`:CHANnel<n>:COLor?` | `"#RRGGBB"\|""` | Colour of the trace, empty = colour of the theme. |
@@ -106,8 +112,8 @@ Every connection has its own status registers and its own error queue.
 | `:CHANnel<n>:RANGe AUTO\|5V\|2V5\|1V\|500MV`<br>`:CHANnel<n>:RANGe?` | `AUTO\|5V\|2V5\|1V\|500MV` | Input range (±) of the ADC at the BNC. AUTO follows the scale. |
 | `:CHANnel<n>:BANDwidth[:LIMit] <Hz>\|OFF`<br>`:CHANnel<n>:BANDwidth[:LIMit]?` | `<Hz>` | Low-pass filter: a shortcut for the filter commands. 0 = off. |
 | `:CHANnel<n>:FILTer:TYPE NONE\|LPASs\|HPASs\|BPASs\|BSTop`<br>`:CHANnel<n>:FILTer:TYPE?` | `NONE\|LPAS\|HPAS\|BPAS\|BST` | Digital filter: none, low, high, band pass, band stop. |
-| `:CHANnel<n>:FILTer:LOW <Hz>`<br>`:CHANnel<n>:FILTer:LOW? [MIN\|MAX\|DEF]` | `<Hz>` | Corner of the high pass, lower corner of the band filters. Range: 1 mHz to 24 MHz. |
-| `:CHANnel<n>:FILTer:HIGH <Hz>`<br>`:CHANnel<n>:FILTer:HIGH? [MIN\|MAX\|DEF]` | `<Hz>` | Corner of the low pass, upper corner of the band filters. Range: 1 mHz to 24 MHz. |
+| `:CHANnel<n>:FILTer:LOW <Hz>`<br>`:CHANnel<n>:FILTer:LOW? [MIN\|MAX\|DEF]` | `<Hz>` | Corner of the high pass, lower corner of the band filters. Range: 1 mHz to 50 MHz. |
+| `:CHANnel<n>:FILTer:HIGH <Hz>`<br>`:CHANnel<n>:FILTer:HIGH? [MIN\|MAX\|DEF]` | `<Hz>` | Corner of the low pass, upper corner of the band filters. Range: 1 mHz to 50 MHz. |
 | `:CHANnel<n>:FILTer:ORDer <n>`<br>`:CHANnel<n>:FILTer:ORDer? [MIN\|MAX\|DEF]` | `<n>` | Order of the filter. Range: 1 to 12. |
 | `:CHANnel<n>:FILTer:DESign butterworth\|bessel\|chebyshev1\|elliptic`<br>`:CHANnel<n>:FILTer:DESign?` | `butterworth\|bessel\|chebyshev1\|elliptic` | Shape of the filter. |
 | `:CHANnel<n>:FILTer:ZPHase ON\|OFF`<br>`:CHANnel<n>:FILTer:ZPHase?` | `1\|0` | Filter without delay. |
@@ -122,9 +128,10 @@ Every connection has its own status registers and its own error queue.
 | `:TIMebase:SRATe <S/s>\|AUTO`<br>`:TIMebase:SRATe? [MIN\|MAX\|DEF]` | `<S/s>` | Wanted sample rate; 0 = AUTO. `:ACQuire:SRATe?` tells the real one. Range: 1 S/s to 48 MS/s. |
 | `:TIMebase:POINts <n>\|AUTO`<br>`:TIMebase:POINts? [MIN\|MAX\|DEF]` | `<n>` | Wanted samples per channel; 0 = AUTO. Range: 100 pts to 16777216 pts. |
 | `:TIMebase:ROLL AUTO\|ON\|OFF`<br>`:TIMebase:ROLL?` | `AUTO\|ON\|OFF` | Roll mode; AUTO rolls from 200 ms per division on. |
+| `:TIMebase:VIEW <s>`<br>`:TIMebase:VIEW? [MIN\|MAX\|DEF]` | `<s>` | How far the screen is moved along a stopped record; 0 = around the trigger. The next acquisition sets it back. Range: -1000000 s to 1000000 s. |
 | `:TIMebase:ZOOM[:STATe] ON\|OFF`<br>`:TIMebase:ZOOM[:STATe]?` | `1\|0` | Zoom window. |
-| `:TIMebase:ZOOM:CENTer <s>`<br>`:TIMebase:ZOOM:CENTer? [MIN\|MAX\|DEF]` | `<s>` | Middle of the zoom window relative to the trigger. Range: -100000 s to 100000 s. |
-| `:TIMebase:ZOOM:SCALe <s>`<br>`:TIMebase:ZOOM:SCALe? [MIN\|MAX\|DEF]` | `<s>` | Seconds per division of the zoom window. Range: 100 ps to 1000 s. |
+| `:TIMebase:ZOOM:CENTer <s>`<br>`:TIMebase:ZOOM:CENTer? [MIN\|MAX\|DEF]` | `<s>` | Middle of the zoom window relative to the trigger. Range: -1000000 s to 1000000 s. |
+| `:TIMebase:ZOOM:SCALe <s>`<br>`:TIMebase:ZOOM:SCALe? [MIN\|MAX\|DEF]` | `<s>` | Seconds per division of the zoom window. Range: 1 ps to 1000 s. |
 
 ## Trigger
 
@@ -147,7 +154,7 @@ The scope has no trigger hardware; all types run in software on the sample strea
 | `:TRIGger:TIME[:LOWer] <s>`<br>`:TRIGger:TIME[:LOWer]? [MIN\|MAX\|DEF]` | `<s>` | Time limit; also the pause for timeout and Nth edge. Range: 0 s to 1000 s. |
 | `:TRIGger:TIME:UPPer <s>`<br>`:TRIGger:TIME:UPPer? [MIN\|MAX\|DEF]` | `<s>` | Second time limit. Range: 0 s to 1000 s. |
 | `:TRIGger:WINDow:CROSsing ENTer\|LEAVe`<br>`:TRIGger:WINDow:CROSsing?` | `ENT\|LEAV` | Window: trigger on entering or on leaving the range between the levels. |
-| `:TRIGger:NEDGe:COUNt <n>`<br>`:TRIGger:NEDGe:COUNt? [MIN\|MAX\|DEF]` | `<n>` | Nth edge after a pause. Range: 1 to 65535. |
+| `:TRIGger:NEDGe:COUNt <n>`<br>`:TRIGger:NEDGe:COUNt? [MIN\|MAX\|DEF]` | `<n>` | Nth edge after a pause. Range: 1 to 1000000. |
 | `:TRIGger:PATTern:CHANnel1 X\|H\|L\|R\|F`<br>`:TRIGger:PATTern:CHANnel1?` | `X\|H\|L\|R\|F` | High, low, don't care, rising or falling edge. |
 | `:TRIGger:PATTern:CHANnel2 X\|H\|L\|R\|F`<br>`:TRIGger:PATTern:CHANnel2?` | `X\|H\|L\|R\|F` | The same for channel 2. |
 | `:TRIGger:PATTern:LEVel1 <level>`<br>`:TRIGger:PATTern:LEVel1? [MIN\|MAX\|DEF]` | `<level>` | Logic level of channel 1 for the pattern. Range: -1 MV to 1 MV. |
@@ -242,7 +249,7 @@ formula above. `time = xorigin + (index - xreference) * xincrement`.
 | `:MATH<n>[:DISPlay] ON\|OFF`<br>`:MATH<n>[:DISPlay]?` | `1\|0` | Math trace on or off. |
 | `:MATH<n>:{EXPRession\|DEFine} <string>`<br>`:MATH<n>:{EXPRession\|DEFine}?` | `<string>` | What to compute, e.g. `"CH1 * CH2"`. Mistakes are reported at once. |
 | `:MATH<n>:SCALe <units>`<br>`:MATH<n>:SCALe? [MIN\|MAX\|DEF]` | `<units>` | Units per division. Range: 1e-15 to 1e+15. |
-| `:MATH<n>:POSition <div>`<br>`:MATH<n>:POSition? [MIN\|MAX\|DEF]` | `<div>` | Position of the zero line in divisions. Range: -20 div to 20 div. |
+| `:MATH<n>:POSition <div>`<br>`:MATH<n>:POSition? [MIN\|MAX\|DEF]` | `<div>` | Position of the zero line in divisions. Range: -100 div to 100 div. |
 | `:MATH<n>:UNITs <string>`<br>`:MATH<n>:UNITs?` | `<string>` | Unit; empty = worked out from the expression. |
 | `:MATH<n>:LABel <string>`<br>`:MATH<n>:LABel?` | `<string>` | Name shown at the trace. |
 | `:MATH<n>:COLor "#RRGGBB"\|""`<br>`:MATH<n>:COLor?` | `"#RRGGBB"\|""` | Colour, empty = colour of the theme. |
@@ -326,8 +333,8 @@ formula above. `time = xorigin + (index - xreference) * xincrement`.
 | `:CURSor:SOURce CH<n>\|MATH<n>\|REF<n>`<br>`:CURSor:SOURce?` | `CH<n>\|MATH<n>\|REF<n>` | Trace of the voltage cursors. |
 | `:CURSor:X1 <s>`<br>`:CURSor:X1? [MIN\|MAX\|DEF]` | `<s>` | First time cursor relative to the trigger. Range: -1000000 s to 1000000 s. |
 | `:CURSor:X2 <s>`<br>`:CURSor:X2? [MIN\|MAX\|DEF]` | `<s>` | Second time cursor. Range: -1000000 s to 1000000 s. |
-| `:CURSor:Y1 <level>`<br>`:CURSor:Y1? [MIN\|MAX\|DEF]` | `<level>` | First level cursor. Range: -1 MV to 1 MV. |
-| `:CURSor:Y2 <level>`<br>`:CURSor:Y2? [MIN\|MAX\|DEF]` | `<level>` | Second level cursor. Range: -1 MV to 1 MV. |
+| `:CURSor:Y1 <level>`<br>`:CURSor:Y1? [MIN\|MAX\|DEF]` | `<level>` | First level cursor. Range: -1 TV to 1 TV. |
+| `:CURSor:Y2 <level>`<br>`:CURSor:Y2? [MIN\|MAX\|DEF]` | `<level>` | Second level cursor. Range: -1 TV to 1 TV. |
 | `:CURSor:XDELta?` | `<s>` | X2 - X1. |
 | `:CURSor:YDELta?` | `<units>` | Y2 - Y1. |
 | `:CURSor:FREQuency?` | `<Hz>` | 1 / (X2 - X1). |
@@ -352,6 +359,9 @@ formula above. `time = xorigin + (index - xreference) * xincrement`.
 | `:DISPlay:XY[:STATe] ON\|OFF`<br>`:DISPlay:XY[:STATe]?` | `1\|0` | XY mode. |
 | `:DISPlay:XY:XSOurce CH<n>\|MATH<n>\|REF<n>`<br>`:DISPlay:XY:XSOurce?` | `CH<n>\|MATH<n>\|REF<n>` | Horizontal trace of the XY mode. |
 | `:DISPlay:XY:YSOurce CH<n>\|MATH<n>\|REF<n>`<br>`:DISPlay:XY:YSOurce?` | `CH<n>\|MATH<n>\|REF<n>` | Vertical trace of the XY mode. |
+| `:DISPlay:XY:COMPonent[:STATe] ON\|OFF`<br>`:DISPlay:XY:COMPonent[:STATe]?` | `1\|0` | Component test: the vertical trace is the voltage across a series resistor and is shown as a current. |
+| `:DISPlay:XY:COMPonent:RESistance <ohm>`<br>`:DISPlay:XY:COMPonent:RESistance? [MIN\|MAX\|DEF]` | `<ohm>` | Series resistor of the component test. Range: 1 mohm to 1 Gohm. |
+| `:DISPlay:XY:COMPonent:CIRCuit LOW\|HIGH\|DIRect`<br>`:DISPlay:XY:COMPonent:CIRCuit?` | `LOW\|HIGH\|DIR` | Where the resistor sits: to ground, to the source, or the vertical trace is its voltage drop. |
 | `:{HCOPy\|DISPlay}:DATA?` | `<block with a PNG file>` | Picture of the screen. Needs the program window. |
 
 ## Reference traces
@@ -365,8 +375,8 @@ formula above. `time = xorigin + (index - xreference) * xincrement`.
 | `:REFerence<n>:VALid?` | `0\|1` | Is there a reference? |
 | `:REFerence<n>[:DISPlay] ON\|OFF`<br>`:REFerence<n>[:DISPlay]?` | `1\|0` | Show the reference. |
 | `:REFerence<n>:SCALe <units>\|AUTO`<br>`:REFerence<n>:SCALe? [MIN\|MAX\|DEF]` | `<units>` | Units per division; 0 = AUTO = as recorded. Range: 1e-15 to 1e+15. |
-| `:REFerence<n>:POSition <div>`<br>`:REFerence<n>:POSition? [MIN\|MAX\|DEF]` | `<div>` | Position of the zero line in divisions. Range: -20 div to 20 div. |
-| `:REFerence<n>:SKEW <s>`<br>`:REFerence<n>:SKEW? [MIN\|MAX\|DEF]` | `<s>` | Shift in time. Range: -100000 s to 100000 s. |
+| `:REFerence<n>:POSition <div>`<br>`:REFerence<n>:POSition? [MIN\|MAX\|DEF]` | `<div>` | Position of the zero line in divisions. Range: -100 div to 100 div. |
+| `:REFerence<n>:SKEW <s>`<br>`:REFerence<n>:SKEW? [MIN\|MAX\|DEF]` | `<s>` | Shift in time. Range: -1000000 s to 1000000 s. |
 | `:REFerence<n>:LABel <string>`<br>`:REFerence<n>:LABel?` | `<string>` | Name shown at the trace. |
 
 ## Power, jitter and frequency response
@@ -378,13 +388,17 @@ The queries evaluate the newest record with these settings and answer in JSON, e
 | `:POWer:VOLTage CH<n>\|MATH<n>\|REF<n>`<br>`:POWer:VOLTage?` | `CH<n>\|MATH<n>\|REF<n>` | Voltage trace. |
 | `:POWer:CURRent CH<n>\|MATH<n>\|REF<n>`<br>`:POWer:CURRent?` | `CH<n>\|MATH<n>\|REF<n>` | Current trace. |
 | `:POWer:FREQuency <Hz>\|AUTO`<br>`:POWer:FREQuency? [MIN\|MAX\|DEF]` | `<Hz>` | Fundamental; 0 = AUTO. Set it for PWM-driven loads. Range: 10 mHz to 1 MHz. |
-| `:POWer:CLASs A\|B\|C\|D`<br>`:POWer:CLASs?` | `A\|B\|C\|D` | Class of the IEC 61000-3-2 limits. |
+| `:POWer:CLASs A\|B\|C\|D\|NONE`<br>`:POWer:CLASs?` | `A\|B\|C\|D\|NONE` | Class of the IEC 61000-3-2 limits. |
 | `:POWer:RATed <W>`<br>`:POWer:RATed? [MIN\|MAX\|DEF]` | `<W>` | Rated power for class C and D. Range: 0 W to 1 MW. |
 | `:POWer:RDSon <ohm>`<br>`:POWer:RDSon? [MIN\|MAX\|DEF]` | `<ohm>` | On-resistance of a switch for its conduction loss. Range: 0 ohm to 1 Mohm. |
 | `:POWer:DATA?` | `<JSON>` | Active, apparent and reactive power, power factor, harmonics and more. |
 | `:JITTer:SOURce CH<n>\|MATH<n>\|REF<n>`<br>`:JITTer:SOURce?` | `CH<n>\|MATH<n>\|REF<n>` | Trace to examine. |
 | `:JITTer:TYPE TIE\|PERiod\|CYCLe\|HALF\|EYE`<br>`:JITTer:TYPE?` | `TIE\|PER\|CYCL\|HALF\|EYE` | Time interval error, period, cycle to cycle, half period, eye diagram. |
 | `:JITTer:INTerval <s>\|AUTO`<br>`:JITTer:INTerval? [MIN\|MAX\|DEF]` | `<s>` | Unit interval; 0 = AUTO = from the edges. Range: 1 ns to 1000 s. |
+| `:JITTer:LOOP <Hz>\|OFF`<br>`:JITTer:LOOP? [MIN\|MAX\|DEF]` | `<Hz>` | Loop bandwidth of the ideal clock; it follows slower changes. 0 = OFF = constant frequency. Range: 1 mHz to 1 MHz. |
+| `:JITTer:EYE:MASK[:STATe] ON\|OFF`<br>`:JITTer:EYE:MASK[:STATe]?` | `1\|0` | Count the samples inside a hexagon in the middle of the eye. |
+| `:JITTer:EYE:MASK:WIDTh <percent>`<br>`:JITTer:EYE:MASK:WIDTh? [MIN\|MAX\|DEF]` | `<percent>` | Width of the hexagon in percent of the unit interval. Range: 5 % to 100 %. |
+| `:JITTer:EYE:MASK:HEIGht <percent>`<br>`:JITTer:EYE:MASK:HEIGht? [MIN\|MAX\|DEF]` | `<percent>` | Height of the hexagon in percent of the amplitude. Range: 5 % to 100 %. |
 | `:JITTer:DATA?` | `<JSON>` | Mean, RMS and peak-to-peak jitter, or the figures of the eye. |
 | `:BODE:REFerence CH<n>\|MATH<n>\|REF<n>`<br>`:BODE:REFerence?` | `CH<n>\|MATH<n>\|REF<n>` | Input of the device under test. |
 | `:BODE:OUTPut CH<n>\|MATH<n>\|REF<n>`<br>`:BODE:OUTPut?` | `CH<n>\|MATH<n>\|REF<n>` | Output of the device under test. |
@@ -434,8 +448,8 @@ Error -241 if a real oscilloscope is connected.
 | `:SYSTem:VERSion?` | `1999.0` | Version of the SCPI rules. |
 | `:SYSTem:HELP:HEADers?` | `<block with one header per line>` | All commands. |
 | `:SYSTem:PRESet` |  | Same as `*RST`. |
-| `:SYSTem:SETTings <JSON string or block>`<br>`:SYSTem:SETTings?` | `<JSON>` | All settings, or a part of them, as JSON. What is left out stays as it is. |
-| `:SETTing "<path>",<value>`<br>`:SETTing? ["<path>"]` | `<value> or <JSON>` | Any setting by its path, for what has no command of its own, e.g. `SETTing "trigger.level",1.5`. The paths are those of the script API. Without path the query returns everything. |
+| `:SYSTem:SETTings <JSON string or block>`<br>`:SYSTem:SETTings?` | `<JSON>` | All settings, or a part of them, as JSON, e.g. `'{"trigger": {"level": 1.5}}'`. What is left out stays as it is; a list of measurements or decoders and the options of a protocol are replaced as a whole. If a name or a value is wrong, nothing is changed and the error queue says what it is. |
+| `:SETTing "<path>",<value>`<br>`:SETTing? ["<path>"]` | `<value> or <JSON>` | Any setting by its path, for what has no command of its own, e.g. `SETTing "trigger.level",1.5`. The paths are those of the script API; that of a group takes JSON as above. Without path the query returns everything. |
 | `:PRESet:LOAD <name>` |  | Apply a preset. |
 | `:PRESet:SAVE <name>` |  | Store the present settings as a preset; replaces one of the same name. |
 | `:PRESet:CATalog?` | `<string>,...` | All presets. |
@@ -577,6 +591,7 @@ Error -241 if a real oscilloscope is connected.
 | -310 | System error |
 | -350 | Queue overflow |
 | -363 | Input buffer overrun |
+| -410 | Query INTERRUPTED |
 
 ## Example with a plain socket
 

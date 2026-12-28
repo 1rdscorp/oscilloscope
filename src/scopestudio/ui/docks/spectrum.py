@@ -9,14 +9,14 @@ from __future__ import annotations
 
 import math
 from collections.abc import Sequence
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from functools import partial
 from typing import ClassVar
 
 import numpy as np
 import pyqtgraph as pg
 from PySide6.QtCore import QEvent, QPointF, Qt, QTimer, Signal
-from PySide6.QtGui import QColor, QHideEvent, QKeyEvent, QMouseEvent, QResizeEvent, QWheelEvent
+from PySide6.QtGui import QColor, QKeyEvent, QMouseEvent, QResizeEvent, QWheelEvent
 from PySide6.QtWidgets import (
     QCheckBox,
     QHBoxLayout,
@@ -32,7 +32,7 @@ from scopestudio.dsp import spectrum as S
 from scopestudio.instrument import AnalysisResult
 from scopestudio.io import exporters
 from scopestudio.ui import theme
-from scopestudio.ui.docks.base import Panel
+from scopestudio.ui.docks.base import Panel, in_front
 from scopestudio.ui.docks.common import (
     AdaptiveSplitter,
     CornerText,
@@ -543,7 +543,6 @@ class SpectrumPanel(Panel):
         self._result: AnalysisResult | None = None  # the one on display; stays during a hold
         self._view: _View | None = None
         self._linear_top = 0.0
-        self._switched_on = False
         self.plot = SpectrumPlot()
         self.hint = Hint(self.plot)
         self._build_toolbar()
@@ -721,16 +720,11 @@ class SpectrumPanel(Panel):
     # -- switching the analysis on and off ---------------------------------------------
 
     def activated(self) -> None:
-        if not self.state.settings.spectrum.enabled:
-            self._switched_on = True
-            self.state.set("spectrum.enabled", True)
+        self.state.set("spectrum.enabled", True)
 
-    def hideEvent(self, event: QHideEvent) -> None:
-        super().hideEvent(event)
-        # A minimised window hides its panels too (spontaneous); a running average must not be lost.
-        s = self.state.settings.spectrum
-        if self._switched_on and not event.spontaneous() and s.average == "off":
-            self._switched_on = False
+    def deactivated(self) -> None:
+        # Nobody else shows the spectrum, but a running average must not be lost.
+        if self.state.settings.spectrum.average == "off":
             self.state.set("spectrum.enabled", False)
 
     def resizeEvent(self, event: QResizeEvent) -> None:
@@ -834,7 +828,7 @@ class SpectrumPanel(Panel):
         self.span.setValue(max(stop - s.start_hz, 0.0))
 
     def _settings_changed(self) -> None:
-        if self.isVisible():
+        if in_front(self):
             self.activated()  # a preset or a demo scenario may have switched the analysis off
         s = self.state.settings.spectrum
         in_db = s.units.startswith("dB")
@@ -846,6 +840,10 @@ class SpectrumPanel(Panel):
         self.clear_button.setEnabled(s.average != "off")
         self.plot.set_log(s.log_frequency)
         self._linear_top = 0.0
+        if self.hold.isChecked() and self._result is not None:
+            # No new result will come for the held spectra, so they change over to the new unit here.
+            held = {k: replace(v, units=s.units, ohms=s.dbm_ohms) for k, v in self._result.spectra.items()}
+            self._result = replace(self._result, spectra=held)
         self._apply_span()
         self._draw_levels()
         self._submit()
@@ -862,6 +860,8 @@ class SpectrumPanel(Panel):
     def show_result(self, result: AnalysisResult) -> None:
         if self.hold.isChecked() and self._result is not None and self._result.spectra:
             return
+        if self.state.settings.spectrum.enabled and not result.settings.spectrum.enabled:
+            return  # from before the panel came to the front; the next one has a spectrum
         self._result = result
         keys = list(result.spectra)
         if [self.focus.itemData(i) for i in range(self.focus.count())] != keys:
@@ -901,7 +901,7 @@ class SpectrumPanel(Panel):
     def _submit(self) -> None:
         """Reduce the spectra to the pixels of the plot on a thread."""
         result = self._result
-        if result is None or not result.spectra or not self.isVisible():
+        if result is None or not result.spectra or not self.seen:
             return
         s = self.state.settings.spectrum
         focus = self.focus.currentData() or next(iter(result.spectra))

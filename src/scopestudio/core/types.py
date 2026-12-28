@@ -12,7 +12,8 @@ Conventions
   ``"MATH1".."MATH4"`` and ``"REF1".."REF4"``.
 * Settings objects are plain dataclasses that round-trip through JSON with
   :func:`to_dict` / :func:`from_dict`.  Unknown keys are ignored and missing keys take
-  their default, so old session files keep loading.
+  their default, so old session files keep loading.  :data:`LIMITS` and :data:`CHOICES` say
+  which values make sense; nothing else gets through :func:`from_dict`.
 """
 
 from __future__ import annotations
@@ -24,11 +25,16 @@ import time
 import types as _pytypes
 import typing
 from dataclasses import dataclass, field
+from functools import lru_cache
 from typing import Any
 
 import numpy as np
 
 CHANNELS = ("CH1", "CH2")
+MATH_KEYS = ("MATH1", "MATH2", "MATH3", "MATH4")
+REFERENCE_KEYS = ("REF1", "REF2", "REF3", "REF4")
+#: Every trace name there is.
+TRACES = (*CHANNELS, *MATH_KEYS, *REFERENCE_KEYS)
 H_DIVS = 10
 V_DIVS = 8
 
@@ -351,6 +357,7 @@ class XySettings:
     y: str = "CH2"
     component_test: bool = False  # Y is the voltage across a series resistor: show a current
     series_ohm: float = 1000.0
+    circuit: str = "low"  # where it sits: low (to ground) | high (to the source) | direct (Y is its drop)
 
 
 @dataclass
@@ -368,6 +375,10 @@ class JitterSettings:
     source: str = "CH1"
     kind: str = "tie"  # period | cycle | half | tie | eye
     unit_interval_s: float = 0.0  # 0 = recovered from the edges
+    loop_hz: float = 0.0  # the ideal clock follows slower changes than this; 0 = constant frequency
+    eye_mask: bool = False  # count the samples inside a hexagon in the middle of the eye
+    eye_mask_width: float = 0.5  # of the unit interval
+    eye_mask_height: float = 0.5  # of the amplitude
 
 
 @dataclass
@@ -431,6 +442,205 @@ class ScopeSettings:
 
     def copy(self) -> ScopeSettings:
         return from_dict(ScopeSettings, to_dict(self))
+
+
+# --------------------------------------------------------------------------------------
+# What settings may be
+# --------------------------------------------------------------------------------------
+
+
+@dataclass(frozen=True)
+class Limits:
+    """Range of a numeric setting."""
+
+    low: float
+    high: float
+    zero: bool = False  # 0 is allowed as well: it stands for "automatic" or "off"
+    both_signs: bool = False  # the range is that of the magnitude
+
+    def clamp(self, value: float) -> float:
+        """The nearest allowed value, of the type of ``value``.  ``value`` must not be NaN."""
+        if self.zero and (value == 0 or (value < 0 and not self.both_signs)):
+            return type(value)(0)
+        size = min(max(abs(value) if self.both_signs else value, self.low), self.high)
+        return type(value)(-size if self.both_signs and value < 0 else size)
+
+
+_LEVEL = Limits(-1e15, 1e15)  # in units of a trace
+_SCALE = Limits(1e-15, 1e15)  # units per division
+_SCREENS = Limits(-100.0, 100.0)  # divisions
+_SHARE = Limits(0.0, 1.0)
+_MOMENT = Limits(-1e6, 1e6)  # seconds relative to the trigger
+_WAIT = Limits(0.0, 1000.0)
+_FREQUENCY = Limits(1e-3, 50e6)
+_DECIBEL = Limits(-300.0, 300.0)
+_CODE = 2**64 - 1
+
+#: Range of every numeric setting.  They are at least as wide as those of the controls and of SCPI and
+#: keep out what no part of the program could work with: a time per division of 0, a count that does
+#: not fit into a control, a level beyond the range of float32.
+LIMITS: dict[type, dict[str, Limits]] = {
+    FilterSettings: {"low_hz": _FREQUENCY, "high_hz": _FREQUENCY, "order": Limits(1, 12)},
+    ChannelSettings: {
+        "volts_per_div": Limits(1e-3, 50.0),
+        "position_div": _SCREENS,
+        "probe": Limits(1e-6, 1e6),
+        "unit_per_volt": Limits(1e-9, 1e9, both_signs=True),
+        "unit_offset": Limits(-1e9, 1e9),
+        "deskew_s": Limits(-1.0, 1.0),
+        "hw_range": Limits(0, 10),
+        "user_offset_v": Limits(-100.0, 100.0),
+    },
+    SerialTriggerSettings: {"value": Limits(-1, _CODE), "mask": Limits(0, _CODE), "thresholds": _LEVEL},
+    TriggerSettings: {
+        "level": _LEVEL,
+        "level2": _LEVEL,
+        "level_ch1": _LEVEL,
+        "level_ch2": _LEVEL,
+        "hysteresis_div": Limits(0.0, 8.0),
+        "position": _SHARE,
+        "delay_s": Limits(-1e4, 1e4),
+        "holdoff_s": _WAIT,
+        "time_min": _WAIT,
+        "time_max": _WAIT,
+        "nth": Limits(1, 1_000_000),
+        "video_line": Limits(-2, 625),
+        "auto_timeout_s": Limits(1e-3, 1000.0),
+    },
+    TimebaseSettings: {
+        "seconds_per_div": Limits(SECONDS_PER_DIV[0], SECONDS_PER_DIV[-1]),
+        "sample_rate": Limits(1.0, 100e6, zero=True),
+        "record_length": Limits(16, 16 * 1024 * 1024, zero=True),
+        "view_offset_s": _MOMENT,
+        "zoom_center": _MOMENT,
+        "zoom_seconds_per_div": Limits(1e-12, 1000.0),
+    },
+    AcquisitionSettings: {
+        "average_count": Limits(1, 65_536),
+        "hires_bits": Limits(0.0, 12.0),
+        "envelope_count": Limits(0, 65_536),
+        "segments": Limits(1, 10_000),
+        "history_depth": Limits(0, 100_000),
+    },
+    DisplaySettings: {
+        "persistence_seconds": Limits(0.01, 3600.0),
+        "intensity": _SHARE,
+        "line_width": Limits(0.5, 10.0),
+        "grid_intensity": _SHARE,
+    },
+    CursorSettings: {"t1": _MOMENT, "t2": _MOMENT, "y1": _LEVEL, "y2": _LEVEL},
+    MathSettings: {"units_per_div": _SCALE, "position_div": _SCREENS},
+    DecoderSettings: {"thresholds": _LEVEL},
+    SpectrumSettings: {
+        "average_count": Limits(1, 10_000),
+        "fft_size": Limits(16, 16 * 1024 * 1024, zero=True),
+        "start_hz": Limits(0.0, 50e6),
+        "stop_hz": Limits(0.0, 50e6),
+        "ref_level_db": _DECIBEL,
+        "db_per_div": Limits(0.1, 100.0),
+        "dbm_ohms": Limits(1e-3, 1e9),
+        "peak_count": Limits(0, 100),
+        "peak_threshold_db": _DECIBEL,
+    },
+    DeviceSettings: {
+        "cal_frequency_hz": Limits(32.0, 100e3),
+        "transfer_size": Limits(512, 16 * 1024 * 1024, zero=True),
+        "transfer_count": Limits(1, 256, zero=True),
+    },
+    AnalysisSettings: {"threshold_low": _SHARE, "threshold_mid": _SHARE, "threshold_high": _SHARE},
+    MaskSettings: {"x_div": Limits(0.0, 100.0), "y_div": Limits(0.0, 100.0)},
+    XySettings: {"series_ohm": Limits(1e-3, 1e9)},
+    PowerSettings: {
+        "frequency_hz": Limits(0.01, 1e6, zero=True),
+        "rated_power_w": Limits(0.0, 1e6),
+        "on_resistance_ohm": Limits(0.0, 1e6),
+    },
+    JitterSettings: {
+        "unit_interval_s": Limits(1e-9, 1000.0, zero=True),
+        "loop_hz": Limits(1e-3, 1e6, zero=True),
+        "eye_mask_width": Limits(0.05, 1.0),
+        "eye_mask_height": Limits(0.05, 1.0),
+    },
+    BodeSettings: {
+        "start_hz": _FREQUENCY,
+        "stop_hz": _FREQUENCY,
+        "points": Limits(2, 2000),
+        "amplitude": _SHARE,
+    },
+    ReferenceSettings: {
+        "units_per_div": Limits(1e-15, 1e15, zero=True),
+        "position_div": _SCREENS,
+        "time_offset_s": _MOMENT,
+    },
+}
+
+_PATTERN = ("X", "H", "L", "R", "F")
+#: The words that are allowed where a setting is not an enum but has only certain values.  Names of
+#: decoders, measurements, windows, palettes and themes are left to the parts that know them.
+CHOICES: dict[type, dict[str, tuple[Any, ...]]] = {
+    FilterSettings: {"design": ("butterworth", "bessel", "chebyshev1", "elliptic")},
+    ChannelSettings: {"hw_range": (0, 1, 2, 5, 10)},
+    TriggerSettings: {
+        "source": (*CHANNELS, *MATH_KEYS),
+        "pattern_ch1": _PATTERN,
+        "pattern_ch2": _PATTERN,
+        "video_standard": ("PAL", "NTSC"),
+    },
+    TimebaseSettings: {"roll": ("auto", "on", "off")},
+    DisplaySettings: {
+        "persistence": ("off", "phosphor", "infinite"),
+        "grid": ("full", "half", "cross", "none"),
+    },
+    CursorSettings: {"mode": ("off", "time", "voltage", "both", "track"), "source": TRACES},
+    MeasurementRequest: {"source": TRACES, "source2": ("", *TRACES)},
+    SpectrumSettings: {
+        "sources": TRACES,
+        "units": ("dBV", "dBu", "dBm", "dBc", "Vrms", "Vpk", "dBV/rtHz", "V/rtHz"),
+        "average": ("off", "rms", "peak_hold", "exponential"),
+    },
+    DeviceSettings: {"stream_mode": ("auto", "continuous", "burst")},
+    AnalysisSettings: {"gate": ("screen", "zoom", "cursors", "record")},
+    MaskSettings: {"source": TRACES},
+    XySettings: {"x": TRACES, "y": TRACES, "circuit": ("low", "high", "direct")},
+    PowerSettings: {"voltage": TRACES, "current": TRACES, "iec_class": ("", "A", "B", "C", "D")},
+    JitterSettings: {"source": TRACES, "kind": ("period", "cycle", "half", "tie", "eye")},
+    BodeSettings: {"reference": TRACES, "output": TRACES},
+}
+#: A window may be this many times its width away from the trigger; beyond that the times of its
+#: borders could no longer be told apart.
+_FARTHEST = 1e12
+
+
+def _within_limits(obj: Any) -> None:
+    """Bring the own values of a settings object into :data:`LIMITS` and :data:`CHOICES`, in place.
+
+    Numbers are moved to the nearest limit, unknown words become the default.
+    """
+    for name, limits in LIMITS.get(type(obj), {}).items():
+        value = getattr(obj, name)
+        if isinstance(value, dict):
+            value = {key: limits.clamp(item) for key, item in value.items()}
+        else:
+            value = limits.clamp(value)
+        setattr(obj, name, value)
+    for name, choices in CHOICES.get(type(obj), {}).items():
+        value = getattr(obj, name)
+        if isinstance(value, list):
+            setattr(obj, name, [item for item in value if item in choices])
+        elif value not in choices:
+            setattr(obj, name, getattr(type(obj)(), name))
+    if isinstance(obj, TimebaseSettings):
+        for name, scale in (
+            ("view_offset_s", obj.seconds_per_div),
+            ("zoom_center", obj.zoom_seconds_per_div),
+        ):
+            farthest = Limits(-_FARTHEST * scale, _FARTHEST * scale)
+            setattr(obj, name, farthest.clamp(getattr(obj, name)))
+
+
+# --------------------------------------------------------------------------------------
+# Data
+# --------------------------------------------------------------------------------------
 
 
 @dataclass
@@ -536,7 +746,8 @@ def _coerce(tp: Any, value: Any, default: Any) -> Any:
         if not isinstance(value, dict):
             return default
         _, item_tp = typing.get_args(tp)
-        return {str(k): _coerce(item_tp, v, None) for k, v in value.items()}
+        items = {str(k): _coerce(item_tp, v, None) for k, v in value.items()}
+        return items if item_tp is Any else {k: v for k, v in items.items() if v is not None}
     if tp is Any:
         return value
     if isinstance(tp, type) and dataclasses.is_dataclass(tp):
@@ -558,20 +769,27 @@ def _coerce(tp: Any, value: Any, default: Any) -> Any:
     return value
 
 
+_type_hints = lru_cache(maxsize=None)(typing.get_type_hints)
+
+
 def from_dict(cls: type, data: dict[str, Any]) -> Any:
     """Build ``cls`` from :func:`to_dict` output.
 
-    Unknown keys are ignored; wrong types and unknown enum values fall back to the
-    default, so a damaged or newer file never prevents the program from starting.
+    Unknown keys are ignored; wrong types and unknown words fall back to the default, and numbers
+    are moved into :data:`LIMITS`.  So a damaged, foreign or newer file never prevents the program
+    from starting, and no part of the program has to cope with values that make no sense.
     """
     obj = cls()
-    hints = typing.get_type_hints(cls)
+    hints = _type_hints(cls)
     for f in dataclasses.fields(cls):
         if isinstance(data, dict) and f.name in data:
             setattr(obj, f.name, _coerce(hints[f.name], data[f.name], getattr(obj, f.name)))
+    _within_limits(obj)
     if isinstance(obj, ScopeSettings):
         obj.math = _exactly_four(obj.math, MathSettings)
         obj.references = _exactly_four(obj.references, ReferenceSettings)
+        obj.measurements = [m for m in obj.measurements if m is not None]
+        obj.decoders = [d for d in obj.decoders if d is not None]
     return obj
 
 

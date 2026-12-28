@@ -1,0 +1,161 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+#
+# Parts of the finished package that do not bring a licence text of their own: software inside of Python packages,
+# the parts of Python, libusb and the firmware.  collect_licenses.py reads this file.  Python packages with a licence
+# text in their wheel need no entry.
+#
+# A component is in the package if a bundled file matches one of its "files", or if one of its "distributions" is
+# bundled.  "texts" are files of the folder texts; GPL-3.0.txt is the LICENSE of this program.  "text_in" names files
+# that other entries bring, below the folder of the finished package.  "version_of" takes the version from an installed
+# distribution; {version} and {series} (without the last number) can be used in "source" and "texts".
+
+# Files that look like licences but do not apply: the offer to customers of the Qt company, and a font that is not
+# bundled.
+ignore = ["*LicenseRef-Qt-Commercial*", "*DarkGarden*"]
+
+# Where the metadata of a distribution does not name the licence in short.
+[licences]
+pyinstaller = "GPL-2.0-or-later with an exception for the programs it packs"
+pyinstaller-hooks-contrib = "GPL-2.0-or-later, Apache-2.0"
+pyqtgraph = "MIT; colour maps CC-BY-4.0 and CC0-1.0"
+reportlab = "BSD-3-Clause"
+scipy = "BSD-3-Clause and others"
+
+[[component]]
+name = "Firmware of Hantek6022API"
+version = "0x0210"
+licence = "LGPL-2.1-or-later, parts GPL-2.0-or-later"
+homepage = "https://github.com/Ho-Ro/Hantek6022API"
+source = "https://github.com/Ho-Ro/Hantek6022API/archive/cf6a1032f1064397b98da6f297f7ba6f71b5fb78.tar.gz"
+files = ["scopestudio/device/firmware/*.hex"]
+texts = ["LGPL-2.1.txt", "GPL-2.0.txt", "GPL-3.0.txt"]
+note = """
+Unmodified files dso6022be-firmware.hex and dso6022bl-firmware.hex, loaded into the RAM of the scope.  Their source
+code, with the library fx2lib, is in the folder Firmware of the archive above, commit
+cf6a1032f1064397b98da6f297f7ba6f71b5fb78.
+Copyright (C) 2009 Ubixum, Inc.; (C) 2015 Jochen Hoenicke; (C) 2016 Stefan Brüns; (C) 2016 Uwe Hermann;
+(C) 2019-2024 Martin Homuth-Rosemann."""
+
+[[component]]
+name = "Qt"
+version_of = "PySide6_Essentials"
+licence = "LGPL-3.0-only"
+homepage = "https://www.qt.io"
+source = "https://download.qt.io/archive/qt/{series}/{version}/submodules/"
+files = ["PySide6/Qt6*", "PySide6/plugins/*", "PySide6/Qt/*"]
+texts = ["LGPL-3.0.txt", "GPL-3.0.txt", "qt-notices-{version}.txt"]
+note = """
+Unmodified libraries of the Qt Company: qtbase, qtsvg and qtimageformats.
+Copyright (C) The Qt Company Ltd. and other contributors."""
+
+[[component]]
+name = "Qt for Python"
+version_of = "PySide6_Essentials"
+licence = "LGPL-3.0-only"
+homepage = "https://pyside.org"
+source = "https://download.qt.io/official_releases/QtForPython/pyside6/PySide6-{version}-src/"
+distributions = ["PySide6_Essentials", "PySide6_Addons", "shiboken6"]
+texts = ["LGPL-3.0.txt", "GPL-3.0.txt"]
+note = """
+The Python packages PySide6 and shiboken6, unmodified.
+Copyright (C) The Qt Company Ltd. and other contributors."""
+
+[[component]]
+name = "libusb"
+version = "1.0.30"
+licence = "LGPL-2.1-or-later"
+homepage = "https://libusb.info"
+source = "https://github.com/libusb/libusb/releases/download/v{version}/libusb-{version}.tar.bz2"
+files = ["libusb-1.0*", "usb1/libusb-1.0*"]
+texts = ["LGPL-2.1.txt", "libusb-authors.txt"]
+note = "The DLL of the official release, unmodified."
+
+[[component]]
+name = "PortAudio"
+licence = "MIT"
+homepage = "https://www.portaudio.com"
+source = "https://github.com/spatialaudio/portaudio-binaries"
+files = ["*libportaudio*"]
+texts = ["portaudio.txt"]
+note = "Part of python-sounddevice."
+
+[[component]]
+name = "OpenBLAS"
+licence = "BSD-3-Clause, with LAPACK (BSD-3-Clause) and the GCC run-time library (GPL-3.0 with GCC exception)"
+homepage = "https://www.openblas.net"
+source = "https://github.com/OpenMathLib/OpenBLAS"
+files = ["*openblas*"]
+text_in = ["numpy/LICENSE.txt", "scipy/LICENSE.txt"]
+note = "Part of NumPy and SciPy."
+
+[[component]]
+name = "Python"
+python = true
+licence = "PSF-2.0"
+homepage = "https://www.python.org"
+source = "https://www.python.org/ftp/python/{version}/"
+texts = ["python-{series}.txt"]
+note = "The text contains the licences of expat, libffi, libmpdec, mimalloc, zlib and other parts of Python."
+
+[[component]]
+name = "OpenSSL"
+licence = "Apache-2.0"
+homepage = "https://www.openssl.org"
+files = ["libcrypto*", "libssl*"]
+texts = ["Apache-2.0.txt"]
+note = """
+Part of Python.
+Copyright (C) 1998-2026 The OpenSSL Authors. Copyright (C) 1995-1998 Eric A. Young, Tim J. Hudson."""
+
+[[component]]
+name = "bzip2"
+licence = "bzip2-1.0.6"
+homepage = "https://sourceware.org/bzip2/"
+files = ["_bz2*", "*/_bz2*"]
+texts = ["bzip2.txt"]
+note = "Part of Python."
+
+[[component]]
+name = "XZ Utils (liblzma)"
+licence = "public domain"
+homepage = "https://tukaani.org/xz/"
+files = ["_lzma*", "*/_lzma*"]
+texts = ["xz.txt"]
+note = "Part of Python."
+
+[[component]]
+name = "Microsoft C and C++ run-time libraries"
+licence = "Microsoft Visual Studio licence terms, distributable code"
+homepage = "https://visualstudio.microsoft.com/license-terms/"
+files = ["*vcruntime140*", "*msvcp140*", "ucrtbase.dll", "api-ms-win-*"]
+texts = ["microsoft-runtime.txt"]
+
+[[component]]
+name = "Bitstream Vera fonts"
+licence = "Bitstream-Vera"
+homepage = "https://download.gnome.org/sources/ttf-bitstream-vera/1.10/"
+files = ["reportlab/fonts/Vera*"]
+text_in = ["reportlab/reportlab/fonts/bitstream-vera-license.txt"]
+note = """
+Used in PDF reports.
+Copyright (C) 2003 Bitstream, Inc. Bitstream Vera is a trademark of Bitstream, Inc."""
+
+[[component]]
+name = "CET colour maps"
+licence = "CC-BY-4.0"
+homepage = "https://colorcet.com"
+files = ["pyqtgraph/colors/maps/CET-*"]
+text_in = ["pyqtgraph/pyqtgraph/colors/maps/CC-BY license - applies to CET color map data.txt"]
+note = """
+Part of pyqtgraph.
+Copyright (C) Peter Kovesi. Good Colour Maps: How to Design Them. arXiv:1509.03700 [cs.GR] 2015."""
+
+[[component]]
+name = "Turbo colour map"
+licence = "Apache-2.0"
+homepage = "https://research.google/blog/turbo-an-improved-rainbow-colormap-for-visualization/"
+files = ["pyqtgraph/colors/maps/turbo.csv"]
+texts = ["Apache-2.0.txt"]
+note = """
+Part of pyqtgraph.
+Copyright 2019 Google LLC. By Anton Mikhailov."""

@@ -68,7 +68,7 @@ from scopestudio.ui.docks.common import (
     missing_trace,
     mono_width,
     row_height,
-    screen_window,
+    shown_window,
     tidy_table,
     trace_icon,
     trace_label,
@@ -184,6 +184,7 @@ class MeasurementModel(QAbstractTableModel):
     def set_result(self, result: AnalysisResult) -> None:
         self._values = {request_key(v.request): v for v in result.measurements}
         self._traces = result.frame.traces
+        self._remarks = {**result.notes, **result.errors}  # by trace, besides others
         if self.requests:
             last = self.index(len(self.requests) - 1, len(self.COLUMNS) - 1)
             self.dataChanged.emit(self.index(0, 1), last, [Qt.ItemDataRole.DisplayRole])
@@ -209,14 +210,15 @@ class MeasurementModel(QAbstractTableModel):
             if key not in self._traces:
                 return missing_trace(self._state, key) or f"No data from {key}"
         trace = self._traces[request.source]
+        remark = next((self._remarks[key] for key in needed if key in self._remarks), "")
         if not math.isfinite(value.value):
-            return why_missing(request, trace)
+            return remark or why_missing(request, trace)
         clipped = [k for k in needed if self._traces[k].clipped_low or self._traces[k].clipped_high]
         if clipped:
             return f"{clipped[0]} is clipped"
         if request.kind.startswith(("rise_time", "fall_time")) and value.value < 3 * trace.dt:
             return "Fewer than 3 samples per edge"
-        return ""
+        return remark
 
     def cells(self, row: int) -> list[str]:
         """Texts of a row, for the display and the clipboard."""
@@ -599,6 +601,7 @@ class TrendView(QWidget):
         """Draw what is known about ``request``; cheap if nothing changed."""
         if request != self._request:
             self.plot.enableAutoRange()
+            self._job.cancel()  # single cycles of another measurement
         self._request, self._series, self._unit = request, series, unit
         if request is None:
             self.title.clear()
@@ -613,6 +616,7 @@ class TrendView(QWidget):
         if per_cycle and self.each_cycle.isChecked():
             self._show_cycles(request)
             return
+        self._job.cancel()
         if series is None or not len(series.trend):
             self._draw(np.empty(0), np.empty(0), "No values yet. Press Run.")
             return
@@ -623,6 +627,7 @@ class TrendView(QWidget):
         latest = self.state.latest
         trace = gated_traces(self.state, latest.frame).get(request.source) if latest else None
         if trace is None:
+            self._job.cancel()
             self._draw(np.empty(0), np.empty(0), missing_trace(self.state, request.source) or "No data yet.")
             return
         levels = thresholds(self.state)
@@ -977,6 +982,8 @@ class MeasurementsPanel(Panel):
 
     def _collect(self, result: AnalysisResult) -> None:
         """Keep the trends going while the panel is hidden; that costs only microseconds."""
+        if result.stored:
+            return  # looking at an old record is not measuring
         fresh = result.frame.seq != self._collected_seq
         self._collected_seq = result.frame.seq
         for value in result.measurements:
@@ -1044,7 +1051,7 @@ class MeasurementsPanel(Panel):
         """The gate in numbers, because "screen" alone does not say what was measured."""
         s = self.state.settings
         if s.analysis.gate == "screen":
-            start, stop = screen_window(s)
+            start, stop = shown_window(s)
         elif s.analysis.gate == "cursors":
             start, stop = sorted((s.cursors.t1, s.cursors.t2))
         elif s.analysis.gate == "zoom" and s.timebase.zoom_enabled:

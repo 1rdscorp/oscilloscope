@@ -28,10 +28,12 @@ import functools
 import inspect
 import linecache
 import logging
+import math
 import sys
 import threading
 import time
 import traceback
+import types
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -41,11 +43,13 @@ import numpy as np
 
 from scopestudio.automation.scpi import (
     ANALYSIS_TIMEOUT,
+    AcquisitionEnded,
     Completion,
     coerce_setting,
     decoder_options,
     screen_part,
     screen_range,
+    setting_changes,
     spectrum_of,
 )
 from scopestudio.core import types as T
@@ -86,7 +90,7 @@ def _friendly(function: Callable) -> Callable:
             raise ScopeError(f"{error} {error.hint}".strip()) from error
         except KeyError as error:
             raise ScopeError(str(error.args[0]) if error.args else "Unknown name.") from error
-        except (ValueError, TimeoutError) as error:
+        except (ValueError, TimeoutError, AcquisitionEnded) as error:
             raise ScopeError(str(error)) from error
 
     return wrapper
@@ -144,6 +148,13 @@ def record_stream(
         max_seconds=seconds,
         on_finished=lambda status: finished.set(),
     )
+    # A single acquisition or a set of segments would end the stream after its last trigger.
+    lasting = {}
+    if instrument.settings.trigger.mode is T.TriggerMode.SINGLE:
+        lasting["trigger.mode"] = T.TriggerMode.NORMAL
+    if instrument.settings.acquisition.segments > 1:
+        lasting["acquisition.segments"] = 1
+    instrument.update_many(lasting)
     remove = instrument.engine.add_stream_tap(recorder.tap)
     try:
         instrument.run()
@@ -153,6 +164,8 @@ def record_stream(
                 progress(recorder.status)
             if instrument.device is None or time.monotonic() > stalled_after:
                 break  # unplugged, or the scope delivers much less than it should
+            if not instrument.running and recorder.status.samples:
+                break  # somebody has stopped the scope
     finally:
         remove()
         status = recorder.close()
@@ -196,7 +209,7 @@ class ScopeApi:
     @_friendly
     def run(self) -> None:
         """Acquire continuously."""
-        self.instrument.run()
+        self._completion.run()
 
     @_friendly
     def stop(self) -> None:
@@ -211,35 +224,38 @@ class ScopeApi:
     @_friendly
     def force(self) -> None:
         """Take a record now, without a trigger."""
-        self.instrument.force_trigger()
+        self._completion.force()
 
     @_friendly
     def capture(self, timeout: float = 5.0) -> T.Frame:
         """Wait for a trigger and return the new record. ScopeError if none comes within `timeout` seconds.
 
-        In the trigger mode *auto* you get a record without a trigger after a moment; then `frame.triggered` is
-        False.
+        All samples are newer than the call. An average, an envelope or a set of segments is returned when it is
+        complete; allow enough time for it. In the trigger mode *auto* you get a record without a trigger if not a
+        single trigger comes for a moment; then `frame.triggered` is False. When somebody presses Stop or Run in the
+        window meanwhile, or the scope is disconnected, you get a ScopeError and never an old record.
         """
+        return self._waited(self._completion.capture, timeout)
+
+    @_friendly
+    def wait(self, timeout: float = 5.0) -> T.Frame:
+        """Wait for the next record while the scope runs and return it.
+
+        After `single()` it returns the record of that acquisition.
+        """
+        return self._waited(self._completion.next, timeout)
+
+    def _waited(self, function: Callable[..., AnalysisResult], timeout: float) -> T.Frame:
         try:
-            return self._completion.capture(timeout, self._cancelled).frame
+            return function(timeout, self._cancelled).frame
         except TimeoutError:
             self._checkpoint()
             raise
 
     @_friendly
-    def wait(self, timeout: float = 5.0) -> T.Frame:
-        """Wait for the next record while the scope runs and return it."""
-        before, deadline = self.instrument.last, time.monotonic() + timeout
-        while self.instrument.last is before or self.instrument.last is None:
-            if time.monotonic() > deadline:
-                raise TimeoutError(f"There was no new record within {timeout:g} s.")
-            self.sleep(0.005)
-        return self.instrument.last.frame
-
-    @_friendly
     def autoset(self) -> bool:
         """Find a set-up for the connected signals. False if there is no signal."""
-        return self.instrument.autoset()
+        return self._completion.start(self.instrument.autoset)
 
     @property
     def running(self) -> bool:
@@ -261,9 +277,7 @@ class ScopeApi:
         A dictionary changes several settings in one step: `set({"ch1.probe": 10, "trigger.level": 1.5})`.
         """
         changes = dict(path) if isinstance(path, Mapping) else {path: value}
-        self.instrument.update_many(
-            {name: coerce_setting(self.instrument, name, new) for name, new in changes.items()}
-        )
+        self.instrument.update_many(setting_changes(self.instrument, changes))
 
     @_friendly
     def get(self, path: str) -> Any:
@@ -319,7 +333,7 @@ class ScopeApi:
         trace, result = self._trace(source), self.instrument.last
         if everything or self._is_file(result.frame):
             return trace
-        return screen_part(trace, result.settings)
+        return screen_part(trace, self.instrument)
 
     @_friendly
     def arrays(self, source: str = "CH1", everything: bool = False) -> tuple[np.ndarray, np.ndarray]:
@@ -389,14 +403,13 @@ class ScopeApi:
     @_friendly
     def math(self, number: int, expression: str, unit: str = "") -> None:
         """Switch on math channel 1 to 4: `math(1, "CH1 * CH2", "W")`."""
-        from scopestudio.dsp.math_channels import validate
-
-        problem = validate(expression)
-        if problem:
-            raise ValueError(problem)
-        path = f"math.{number - 1}"
-        self.instrument.update_many(
-            {f"{path}.expression": expression, f"{path}.unit": unit, f"{path}.enabled": True}
+        if number not in (1, 2, 3, 4):
+            raise ValueError("There are the math channels 1 to 4.")
+        self.set(
+            {
+                f"math.{number - 1}.{k}": v
+                for k, v in (("expression", expression), ("unit", unit), ("enabled", True))
+            }
         )
 
     @_friendly
@@ -412,7 +425,7 @@ class ScopeApi:
     @_friendly
     def scenario(self, name: str) -> None:
         """Load signals and a matching set-up on the demo device, e.g. `scenario("I2C sensor")`."""
-        self.instrument.load_scenario(name)
+        self._completion.start(lambda: self.instrument.load_scenario(name))
 
     @_friendly
     def scenarios(self) -> list[str]:
@@ -468,7 +481,7 @@ class ScopeApi:
             raise ValueError(f"There is no option {sorted(unknown)[0]!r}. Known: {', '.join(sorted(known))}.")
         details = export_details(result, self.instrument)
         if not (everything or self._is_file(result.frame) or {"t_start", "t_stop"} & set(options)):
-            details["t_start"], details["t_stop"] = screen_range(result.settings)
+            details["t_start"], details["t_stop"] = screen_range(self.instrument)
         return export(target, result.frame, **{**details, **options}).path
 
     def _save_screenshot(self, target: Path) -> Path:
@@ -581,6 +594,7 @@ def export_details(result: AnalysisResult, instrument: Instrument) -> dict[str, 
 
 
 def save_as_session(path: Path, result: AnalysisResult, instrument: Instrument) -> Path:
+    mask = instrument.mask
     return save_session(
         path,
         Session(
@@ -589,6 +603,7 @@ def save_as_session(path: Path, result: AnalysisResult, instrument: Instrument) 
             references=dict(instrument.references),
             annotations=result.annotations,
             device=device_text(instrument),
+            extra={"mask": mask.to_json()} if mask is not None else {},
         ),
     )
 
@@ -606,6 +621,8 @@ def save_report(path: Path, result: AnalysisResult, instrument: Instrument, **op
     details = {
         "device": device_text(instrument),
         "settings": result.settings,
+        # Without a range the report shows what suits the record, e.g. one from a file.
+        "time_range": screen_range(instrument) if instrument.settings.timebase.view_offset_s else None,
         "measurements": measurement_rows(result.measurements, result.frame),
         "spectra": result.spectra,
         "quality": result.quality,
@@ -644,12 +661,81 @@ class ScriptOutcome:
         return self.status == "finished"
 
 
+def _raise_in_thread(thread: int, exception: type[BaseException] | None) -> None:
+    """Raise ``exception`` in a running thread; None takes back one that has not been raised yet."""
+    ctypes.pythonapi.PyThreadState_SetAsyncExc(
+        ctypes.c_ulong(thread), ctypes.py_object(exception) if exception is not None else None
+    )
+
+
+@contextlib.contextmanager
+def _raising_at_every_line(code: types.CodeType, thread: int) -> Iterator[None]:
+    """``thread`` cannot execute another line of ``code``, not even in an ``except`` or ``finally`` block."""
+
+    def parts(code: types.CodeType) -> Iterator[types.CodeType]:
+        yield code
+        for constant in code.co_consts:
+            if isinstance(constant, types.CodeType):
+                yield from parts(constant)
+
+    def stop(*_: Any) -> None:
+        if threading.get_ident() == thread:
+            raise ScriptStopped
+
+    monitoring, tool = sys.monitoring, 4  # one of the numbers that have no usual owner
+    try:
+        monitoring.use_tool_id(tool, "Scope Studio 6022")
+    except ValueError:  # somebody uses it nevertheless
+        yield
+        return
+    try:
+        monitoring.register_callback(tool, monitoring.events.LINE, stop)
+        for part in parts(code):
+            monitoring.set_local_events(tool, part, monitoring.events.LINE)
+        yield
+    finally:
+        for part in parts(code):
+            monitoring.set_local_events(tool, part, monitoring.events.NO_EVENTS)
+        monitoring.register_callback(tool, monitoring.events.LINE, None)
+        monitoring.free_tool_id(tool)
+
+
+_turns = threading.Lock()
+_scripts_running = 0
+_usual_turn = 0.0
+
+
+@contextlib.contextmanager
+def _short_turns() -> Iterator[None]:
+    """Make a script that computes hand over to the other threads at once.
+
+    Python lets a thread work for 5 ms before another one gets its turn.  The threads of the acquisition and
+    of the window need many short turns, so that a script in a loop would nearly stop them.
+    """
+    global _scripts_running, _usual_turn
+    with _turns:
+        if not _scripts_running:
+            _usual_turn = sys.getswitchinterval()
+            sys.setswitchinterval(min(_usual_turn, 0.0005))
+        _scripts_running += 1
+    try:
+        yield
+    finally:
+        with _turns:
+            _scripts_running -= 1
+            if not _scripts_running:
+                sys.setswitchinterval(_usual_turn)
+
+
 class ScriptRunner:
     """Executes one script at a time.
 
     ``write(text)`` receives everything the script prints, ``finished(outcome)`` the result.  Both are called
     on worker threads.
     """
+
+    #: Seconds that a script gets to clean up after a stop.  Then it cannot catch the exception any more.
+    PATIENCE_S = 0.5
 
     def __init__(
         self,
@@ -666,7 +752,9 @@ class ScriptRunner:
         self._folder = folder
         self._screenshot = screenshot
         self._stopping = threading.Event()
-        self._script_thread: threading.Thread | None = None
+        self._stopped_at = math.inf
+        self._interruptible = threading.Lock()
+        self._script: int | None = None  # the thread, while it executes the script and nothing else
         self._supervisor: threading.Thread | None = None
 
     @property
@@ -683,23 +771,31 @@ class ScriptRunner:
             if self._finished is not None:
                 self._finished(outcome)
 
-        self._stopping.clear()
+        self._prepare()
         self._supervisor = threading.Thread(target=supervise, name="script supervisor", daemon=True)
         self._supervisor.start()
 
     def run(self, source: str, name: str = "script.py", arguments: Sequence[str] = ()) -> ScriptOutcome:
         """Run ``source`` and wait for its end; Ctrl+C stops it."""
-        self._stopping.clear()
+        self._prepare()
         return self._run(source, name, arguments)
 
     def stop(self) -> None:
         """End the script.  It stops at its next Python instruction, but not within ``time.sleep``."""
-        self._stopping.set()
-        thread = self._script_thread
-        if thread is not None and thread.ident is not None and thread.is_alive():
-            ctypes.pythonapi.PyThreadState_SetAsyncExc(
-                ctypes.c_ulong(thread.ident), ctypes.py_object(ScriptStopped)
-            )
+        if not self._stopping.is_set():
+            self._stopped_at = time.monotonic()
+            self._stopping.set()
+        self._interrupt()
+
+    def _interrupt(self) -> None:
+        """Raise ScriptStopped in the script, wherever it is.  Does nothing before and after it."""
+        with self._interruptible:
+            if self._script is not None:
+                _raise_in_thread(self._script, ScriptStopped)
+
+    def _prepare(self) -> None:
+        self._stopping.clear()
+        self._stopped_at = math.inf
 
     def wait(self, timeout: float | None = None) -> bool:
         """Wait for the end of a script; False if it is still running after ``timeout`` seconds."""
@@ -724,38 +820,69 @@ class ScriptRunner:
             screenshot=self._screenshot,
         )
 
-        def body() -> None:
-            # The exception of stop() may arrive a little late, anywhere in this function.
+        def execute() -> None:
+            self._script = threading.get_ident()
+            if self._stopping.is_set():
+                return
             try:
                 exec(code, self._namespace(api, name, arguments))
                 completed.append(True)
-            except ScriptStopped:
-                pass
             except SystemExit as error:
                 failures.extend([error] if error.code not in (None, 0) else [])
                 completed.append(True)
+            except ScriptStopped:
+                raise
             except BaseException as error:
                 failures.append(error)
+
+        def body() -> None:
+            # The exception of stop() may arrive at any moment, also when the script has just ended.
+            try:
+                execute()
+            except ScriptStopped:
+                pass
+            while self._script is not None:
+                try:
+                    self._leave()
+                except ScriptStopped:
+                    pass
 
         lines = source.splitlines(keepends=True)
         linecache.cache[name] = (len(source), None, lines, name)  # for the text of tracebacks
         thread = threading.Thread(target=body, name="script", daemon=True)
-        self._script_thread = thread
-        thread.start()
         try:
-            while thread.is_alive():
-                try:
-                    thread.join(0.2)
-                except KeyboardInterrupt:
-                    self.stop()
+            with _short_turns():
+                thread.start()
+                self._see_to_the_end(thread, code)
             seconds = time.monotonic() - started
             if failures and not self._stopping.is_set():
                 return self._report(failures[0], name, seconds)
             return ScriptOutcome("finished" if completed else "stopped", seconds)
         finally:
             linecache.cache.pop(name, None)
-            self._script_thread = None
             api._close()
+
+    def _see_to_the_end(self, thread: threading.Thread, code: types.CodeType) -> None:
+        """Wait for the end of the script.  Ctrl+C stops it."""
+        while thread.is_alive():
+            try:
+                if time.monotonic() - self._stopped_at < self.PATIENCE_S:
+                    thread.join(0.05)
+                    continue
+                with _raising_at_every_line(code, thread.ident):
+                    while thread.is_alive():
+                        self._interrupt()  # it may be in a library
+                        thread.join(0.05)
+            except KeyboardInterrupt:
+                self.stop()
+
+    def _leave(self) -> None:
+        """On the thread of the script: afterwards no exception can hit it any more."""
+        this = threading.get_ident()
+        _raise_in_thread(this, None)
+        with self._interruptible:
+            _raise_in_thread(this, None)  # one may have come while it waited for the lock
+            self._script = None
 
     def _namespace(self, api: ScopeApi, name: str, arguments: Sequence[str]) -> dict[str, Any]:
         def script_print(*values: Any, sep: str | None = " ", end: str | None = "\n", file: Any = None, flush: bool = False) -> None:  # fmt: skip

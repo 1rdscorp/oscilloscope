@@ -150,6 +150,11 @@ class ScopeDevice(abc.ABC):
         """Stop streaming.  No callback runs after this returns."""
 
     @property
+    def connected(self) -> bool:
+        """Whether the opened device is still there.  Must not disturb a stream."""
+        return True
+
+    @property
     @abc.abstractmethod
     def streaming(self) -> bool: ...
 

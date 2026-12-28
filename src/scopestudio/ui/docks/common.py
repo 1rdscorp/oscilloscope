@@ -77,7 +77,7 @@ from PySide6.QtWidgets import (
 from scopestudio.core.types import CHANNELS, H_DIVS, ScopeSettings, Trace
 from scopestudio.decoders.base import Option
 from scopestudio.ui import theme
-from scopestudio.ui.docks.base import Panel
+from scopestudio.ui.docks.base import Panel, pause_after
 from scopestudio.ui.plots import ThemedPlot
 from scopestudio.ui.state import AppState
 from scopestudio.ui.widgets import ComboBox, CountField, NumberField, Section, compact, dim_label, set_role
@@ -509,8 +509,9 @@ class LatestJob:
     """Runs one background job at a time and keeps only the newest request.
 
     Analysis that is slower than the frame rate then shows fewer updates instead of piling up threads.  After
-    a slow job the next one waits as long as the last one took, so that the display never occupies more than
-    half of a processor core.  Nothing is delivered to a widget that has been deleted meanwhile.
+    a job the next one waits at least as long as the last one took, drawing included, and longer if other panels
+    are in view too, so that the panels leave the live display the time that it needs.  Nothing is delivered to a
+    widget that has been deleted meanwhile.
     """
 
     def __init__(self, state: AppState, owner: QObject, *, rest_ms: int = 0) -> None:
@@ -518,6 +519,7 @@ class LatestJob:
         self._state, self._owner, self._rest = state, owner, rest_ms
         self._waiting: tuple | None = None
         self._began = 0.0
+        self._valid = 0  # number of the job whose result is wanted
         self.busy = False
 
     def submit(
@@ -532,18 +534,32 @@ class LatestJob:
             return
         self.busy = True
         self._waiting = None
+        self._valid += 1
         self._began = time.perf_counter()
         self._state.run_in_background(
             work,
-            partial(self._finish, done),
-            partial(self._finish, failed or self._report),
+            partial(self._finish, self._valid, done),
+            partial(self._finish, self._valid, failed or self._report),
             owner=self._owner,
         )
 
-    def _finish(self, deliver: Callable[[Any], None], outcome: Any) -> None:
-        took = round(1000 * (time.perf_counter() - self._began))
-        QTimer.singleShot(max(self._rest, took), self._owner, self._next)
-        deliver(outcome)
+    def cancel(self) -> None:
+        """Forget what was requested so far: nothing of it is delivered any more.
+
+        To be called when something else is put on display, because the result of a job that is still running
+        would replace it.
+        """
+        self._waiting = None
+        self._valid += 1
+
+    def _finish(self, number: int, deliver: Callable[[Any], None], outcome: Any) -> None:
+        try:
+            if number == self._valid:
+                deliver(outcome)
+        finally:
+            if shiboken6.isValid(self._owner):
+                pause = 1000 * pause_after(self._state, time.perf_counter() - self._began)
+                QTimer.singleShot(round(max(self._rest, pause)), self._owner, self._next)
 
     def _next(self) -> None:
         self.busy = False
@@ -662,9 +678,15 @@ class TraceCombo(ComboBox):
 
 
 def screen_window(s: ScopeSettings) -> tuple[float, float]:
-    """Times of the left and right edge of the screen, relative to the trigger."""
+    """Times of the left and right edge of the screen, relative to the trigger, before it is moved."""
     span = s.timebase.seconds_per_div * H_DIVS
     return -span * s.trigger.position, span * (1 - s.trigger.position)
+
+
+def shown_window(s: ScopeSettings) -> tuple[float, float]:
+    """The same for what is on the screen now, also if it has been moved along a stopped record."""
+    start, stop = screen_window(s)
+    return start + s.timebase.view_offset_s, stop + s.timebase.view_offset_s
 
 
 # --------------------------------------------------------------------------------------

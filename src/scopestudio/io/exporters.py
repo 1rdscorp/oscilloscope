@@ -89,7 +89,7 @@ class ExportOptions:
     decimal: str = "."
     digits: int = 0  # significant digits of samples; 0 = 7 for 32-bit and 10 for 64-bit traces
     measurements: Sequence[MeasurementRow] = ()
-    annotations: Sequence[Annotation] = ()  # decoded data
+    annotations: Sequence[Annotation] = ()  # decoded data; only what lies in the time range is written
     notes: str = ""
     device: str = ""
     wav_format: str = "pcm16"  # pcm16 | float32
@@ -144,6 +144,7 @@ def export(
         path = path.with_suffix(exporter.suffix)
     opts = replace(options or ExportOptions(), **changes)
     check_options(opts)
+    opts = replace(opts, annotations=annotations_between(opts.annotations, opts.t_start, opts.t_stop))
     selected = select(frame, opts)
     with atomic_path(path) as temporary:
         notices = exporter.function(temporary, selected, opts)
@@ -205,6 +206,16 @@ def select(frame: Frame, opts: ExportOptions) -> Frame:
             "Select at least one trace, and a time range that contains samples.",
         )
     return replace(frame, traces=traces)
+
+
+def annotations_between(
+    annotations: Iterable[Annotation], t_start: float | None, t_stop: float | None
+) -> list[Annotation]:
+    """The decoded data that lie at least partly in a time range; None = no limit."""
+    start = -math.inf if t_start is None else t_start
+    stop = math.inf if t_stop is None else t_stop
+    start, stop = min(start, stop), max(start, stop)
+    return [a for a in annotations if a.t_stop > start and a.t_start < stop]
 
 
 class _Progress:

@@ -8,6 +8,7 @@ button that was reached with the Tab key.
 
 from __future__ import annotations
 
+import contextlib
 import logging
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -50,13 +51,15 @@ from scopestudio.core.types import (
     Trace,
 )
 from scopestudio.core.units import parse_si
+from scopestudio.dsp.mask import Mask
 from scopestudio.io import paths
 from scopestudio.io.importers import ImportOptions, MissingSampleRate, file_filters, import_file
 from scopestudio.io.presets import SUFFIX as PRESET_SUFFIX
 from scopestudio.io.presets import PresetStore
 from scopestudio.io.session import SUFFIX as SESSION_SUFFIX
-from scopestudio.io.session import Session, load_session, save_session
+from scopestudio.io.session import Session, load_session, pack_mask, save_session, unpack_mask
 from scopestudio.ui import icons
+from scopestudio.ui.borrow import looking_at_file
 from scopestudio.ui.docks.registry import SPECS
 from scopestudio.ui.files import SESSION_FOLDER, ask_open_path, ask_save_path, folder, timestamp
 from scopestudio.ui.state import AppState
@@ -408,6 +411,8 @@ class Loaded:
     history: list[Frame] = field(default_factory=list)
     references: dict[str, Trace] = field(default_factory=dict)
     notices: list[str] = field(default_factory=list)
+    mask: Mask | None = None
+    session: bool = False  # the file says what was in the memory of the scope, not only a waveform
 
 
 def _next_step(value: float, steps: tuple[float, ...]) -> float:
@@ -460,10 +465,11 @@ def read_file(path: Path, present: ScopeSettings, options: ImportOptions | None 
     """Read a session or a waveform in any known format.  Blocks; raises FileError."""
     if path.suffix.lower() == SESSION_SUFFIX:
         session = load_session(path)
+        settings, mask = keep_bench(session.settings, present), unpack_mask(session.extra)
+        settings.mask.enabled = settings.mask.enabled and mask is not None
         return Loaded(
-            path, keep_bench(session.settings, present), session.frame, session.history, session.references,
-            session.warnings,
-        )  # fmt: skip
+            path, settings, session.frame, session.history, session.references, session.warnings, mask, True
+        )
     imported = import_file(path, options)
     settings = (
         keep_bench(imported.settings, present) if imported.settings else fit_settings(present, imported.frame)
@@ -539,7 +545,12 @@ class FileCommands(QObject):
         instrument = self._state.instrument
         # A file without references, such as a CSV, leaves the present ones alone.
         references = loaded.references or dict(instrument.references)
-        instrument.show_session(loaded.settings, loaded.frame, references, loaded.history)
+        # A session without a waveform is nothing to look at, but settings to work with.
+        only_settings = loaded.frame is None
+        with contextlib.nullcontext() if only_settings else looking_at_file(self._state):
+            if loaded.session:
+                instrument.set_mask(loaded.mask)
+            instrument.show_session(loaded.settings, loaded.frame, references, loaded.history)
         return loaded
 
     def _was_opened(self, loaded: Loaded) -> None:
@@ -620,6 +631,7 @@ class FileCommands(QObject):
             references=dict(instrument.references),
             annotations=latest.annotations if latest is not None else [],
             device=f"{info.model} {info.serial}".strip() if info is not None else "",
+            extra=pack_mask(instrument.mask),
         )
 
     def _was_saved(self, path: Path) -> None:

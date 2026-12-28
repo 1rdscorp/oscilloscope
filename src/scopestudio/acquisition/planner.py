@@ -243,16 +243,17 @@ def hardware_channels(settings: ScopeSettings) -> tuple[str, ...]:
 def gain_code(channel: ChannelSettings) -> int:
     """Most sensitive input range that still covers the visible +-4 divisions.
 
-    The position and a transducer offset move the visible window, so they count too.
+    The position, a transducer offset and a zero correction move the visible window, so they count too.
     """
     if channel.hw_range in RANGES:
         return channel.hw_range
-    scale = channel.probe * channel.unit_per_volt
-    volts_per_div = abs(channel.volts_per_div)
-    offset_div = channel.position_div
+    scale, volts_per_div = channel.scale, abs(channel.volts_per_div)
+    offset = channel.position_div * volts_per_div  # of the zero line from the middle, in volts
     if scale:
-        offset_div += channel.unit_offset / (volts_per_div * abs(scale) or 1.0)
-    needed = (V_DIVS / 2 + abs(offset_div)) * volts_per_div
+        offset += channel.unit_offset / abs(scale)
+    if channel.coupling is not Coupling.AC:  # the correction of a level that AC coupling removes anyway
+        offset += channel.user_offset_v if scale > 0 else -channel.user_offset_v
+    needed = V_DIVS / 2 * volts_per_div + abs(offset)
     fitting = [code for code, full_scale in RANGES.items() if needed <= full_scale * _TOLERANCE]
     return max(fitting, default=min(RANGES))
 

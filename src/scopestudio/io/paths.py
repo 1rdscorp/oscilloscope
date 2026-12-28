@@ -13,13 +13,15 @@ export         ``Documents\\Scope Studio 6022``     ``~/Documents/Scope Studio 6
 
 The environment variable ``SCOPESTUDIO_HOME`` moves all of them below one folder.  So does
 portable mode: if ``portable.flag`` lies next to the program, everything goes into the
-folder ``data`` beside it.
+folder ``data`` beside it.  If that folder cannot be written, the table applies, and
+:func:`storage_notice` says so.
 """
 
 from __future__ import annotations
 
 import contextlib
 import errno
+import functools
 import logging
 import os
 import re
@@ -59,24 +61,56 @@ def program_dir() -> Path | None:
     return Path(sys.executable).resolve().parent if getattr(sys, "frozen", False) else None
 
 
+def _portable_folder() -> Path | None:
+    """Where the files belong in portable mode, whether that works or not."""
+    folder = program_dir()
+    return folder / "data" if folder is not None and (folder / PORTABLE_FLAG).is_file() else None
+
+
+@functools.lru_cache(maxsize=8)  # one answer for as long as the program runs, or its files would be scattered
+def _can_keep_files(root: Path) -> bool:
+    """Whether files can be created in ``root`` and its folder for settings.
+
+    Only trying it out tells: the folders may be there from an earlier start on a medium that is write-protected now, or
+    belong to an administrator.
+    """
+    for folder in (root, root / "config"):
+        probe = folder / f".{uuid.uuid4().hex[:8]}.tmp"
+        try:
+            folder.mkdir(exist_ok=True)
+            probe.write_bytes(b"x")
+            probe.unlink()
+        except OSError as error:
+            log.warning("portable mode is off, %s cannot be written: %s", folder, error)
+            return False
+    return True
+
+
 def portable_root() -> Path | None:
     """Folder for all files in portable mode, else None."""
-    folder = program_dir()
-    if folder is None or not (folder / PORTABLE_FLAG).is_file():
-        return None
-    root = folder / "data"
-    try:
-        root.mkdir(exist_ok=True)
-    except OSError as error:
-        # E.g. copied to a CD or to C:\Program Files: working is better than insisting.
-        log.warning("portable mode is off, %s is not writable: %s", folder, error)
-        return None
-    return root
+    root = _portable_folder()
+    # E.g. copied to a CD or to C:\Program Files: working is better than insisting.
+    return root if root is not None and _can_keep_files(root) else None
+
+
+def _override() -> Path | None:
+    value = os.environ.get(ENV_HOME, "").strip()
+    return Path(value).expanduser().absolute() if value else None
 
 
 def _single_root() -> Path | None:
-    override = os.environ.get(ENV_HOME, "").strip()
-    return Path(override).expanduser().absolute() if override else portable_root()
+    return _override() or portable_root()
+
+
+def storage_notice() -> str:
+    """What the user has to know about the place of the files, "" if they are where they belong."""
+    root = _portable_folder()
+    if root is None or _override() is not None or _can_keep_files(root):
+        return ""
+    return (
+        f"The folder {root} cannot be written, so this portable version keeps its settings in your user profile on this "
+        "PC. Copy the program to a folder that can be written to take them along."
+    )
 
 
 def _environment_dir(name: str, default: Path) -> Path:

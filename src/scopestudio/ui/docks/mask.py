@@ -451,7 +451,7 @@ class FailureSaver:
 
 
 def _save_failure(folder: Path, frame: Frame, settings: Any, mask: Mask | None, device: str) -> Path:
-    from scopestudio.io.session import Session, save_session
+    from scopestudio.io.session import Session, pack_mask, save_session
 
     paths.make_dir(folder)
     moment = datetime.fromtimestamp(frame.wall_time)
@@ -462,7 +462,7 @@ def _save_failure(folder: Path, frame: Frame, settings: Any, mask: Mask | None, 
         title="Mask test failure",
         notes=f'Failed mask "{mask.name}"' if mask else "",
         device=device,
-        extra={"mask": mask.to_dict()} if mask else {},
+        extra=pack_mask(mask),
     )
     return save_session(paths.unique_path(folder / name), session)
 
@@ -705,19 +705,25 @@ class MaskPanel(SidebarPanel):
         self.editor.setVisible(self.edit.isChecked() and mask is not None)
         for widget in (self.enable, self.edit, self.save_button, self.clear_button, self.reset_button):
             widget.setEnabled(mask is not None)
+        self._show_running()
         self._show_name()
 
     # -- settings ----------------------------------------------------------------------
 
     def _sync(self, *_: object) -> None:
-        s = self.state.settings
-        self.enable.setText("Test is running" if s.mask.enabled else "Start test")
         if self._mask is not self._shown_mask:
             self._show_mask(0)
+        self._show_running()
         self._show_name()
-        if not s.mask.enabled:
-            self.verdict.show_state("off")
         self._update_plot()
+
+    def _show_running(self) -> None:
+        """Without a mask nothing is tested, even if the setting is on."""
+        running = self.state.settings.mask.enabled and self._mask is not None
+        self.enable.setChecked(running)
+        self.enable.setText("Test is running" if running else "Start test")
+        if not running:
+            self.verdict.show_state("off")
 
     def _show_name(self) -> None:
         mask, trace = self._mask, self._trace()
@@ -732,6 +738,8 @@ class MaskPanel(SidebarPanel):
                 source = self.state.settings.mask.source
                 text = missing_trace(self.state, source) or f"{source} delivers no trace."
                 role = "warn"
+            elif self.state.latest is not None and (note := self.state.latest.notes.get("mask")):
+                text, role = f"{text}. {note}", "warn"
         set_role(self.name, role)
         self.name.setText(text)
 
@@ -747,6 +755,7 @@ class MaskPanel(SidebarPanel):
 
     def show_result(self, result: AnalysisResult) -> None:
         self.verdict.show_state(self._verdict_of(result))
+        self._show_name()
         self._update_plot()
 
     def _verdict_of(self, result: AnalysisResult) -> str:
@@ -758,7 +767,7 @@ class MaskPanel(SidebarPanel):
 
     def _show_waveform(self) -> None:
         latest = self.state.latest
-        if latest is None or not self.isVisible():
+        if latest is None or not self.seen:
             return
         if self._mask is not self._shown_mask and not self.plot.handles.dragging:
             self._show_mask(0)
@@ -780,7 +789,8 @@ class MaskPanel(SidebarPanel):
         self.folder_button.setEnabled(self.saver.saved > 0 or self.saver.folder().is_dir())
 
     def _counted(self, _counters: MaskCounters) -> None:
-        self._update_counters()  # there may be thousands per second
+        if self.seen:
+            self._update_counters()  # there may be thousands per second
 
     def reset(self) -> None:
         """Count from zero; a new set of files may be saved."""

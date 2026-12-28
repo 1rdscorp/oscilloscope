@@ -7,10 +7,10 @@ prevent the start: damaged settings, layouts and positions are replaced by defau
 
 from __future__ import annotations
 
-import enum
 import importlib
 import logging
 import queue
+import time
 import traceback
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass
@@ -18,7 +18,7 @@ from functools import partial
 from pathlib import Path
 from typing import Any
 
-from PySide6.QtCore import QBuffer, QByteArray, QEvent, QObject, QRect, QSize, Qt, QTimer, Signal
+from PySide6.QtCore import QBuffer, QByteArray, QEvent, QRect, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import (
     QActionGroup,
     QCloseEvent,
@@ -65,12 +65,12 @@ from scopestudio.core.types import (
     TriggerType,
 )
 from scopestudio.core.units import format_compact, format_si
-from scopestudio.device import discovery
 from scopestudio.device.base import RANGES, DeviceDisconnected, DeviceError, DeviceInfo
-from scopestudio.device.discovery import DeviceState, Diagnosis, FoundDevice
+from scopestudio.device.discovery import DeviceState
 from scopestudio.dsp.measurements import GROUPS, REGISTRY
 from scopestudio.io import paths
 from scopestudio.io.presets import Preset, PresetStore, StateStore
+from scopestudio.io.session import pack_mask, unpack_mask
 from scopestudio.ui import icons, theme
 from scopestudio.ui.actions import (
     DOCK_PREFIX,
@@ -81,10 +81,12 @@ from scopestudio.ui.actions import (
     ShortcutDialog,
     takes_text,
 )
+from scopestudio.ui.borrow import OwnState, Swap, keeper_of
+from scopestudio.ui.connector import Connector, Phase
 from scopestudio.ui.control_panel import ControlPanel
 from scopestudio.ui.docks.registry import SPECS, DockTitle, PanelDock, Placeholder, load_object
 from scopestudio.ui.files import folder, open_path
-from scopestudio.ui.info_strip import MODE_NAMES, RUN_STATES, InfoStrip
+from scopestudio.ui.info_strip import MODE_NAMES, RUN_STATES, InfoStrip, record_on_screen
 from scopestudio.ui.state import AppState
 from scopestudio.ui.undo import UndoHistory
 from scopestudio.ui.widgets import (
@@ -135,224 +137,6 @@ def show_error(parent: QWidget | None, title: str, error: BaseException) -> QMes
     box.setModal(False)
     box.show()
     return box
-
-
-# --------------------------------------------------------------------------------------
-# Connecting
-# --------------------------------------------------------------------------------------
-
-
-class Phase(enum.Enum):
-    IDLE = enum.auto()  # connected, or nobody asked for a scope yet
-    SEARCHING = enum.auto()
-    CONNECTING = enum.auto()
-    ABSENT = enum.auto()
-    CHOOSE = enum.auto()  # several usable scopes
-    RELEASED = enum.auto()  # usable, but the user disconnected it
-    FAILED = enum.auto()
-
-
-class Connector(QObject):
-    """Finds and connects a scope in the background and notices when one is plugged in."""
-
-    changed = Signal()  # phase or its texts
-    listed = Signal()  # devices, after refresh_list()
-
-    INTERVAL_MS = 2000
-    #: QSettings key that the device dialog uses as well: serial number, or "demo".
-    LAST_DEVICE = "device/last"
-
-    def __init__(self, state: AppState, parent: QObject | None = None) -> None:
-        super().__init__(parent)
-        self._state = state
-        self._instrument = state.instrument
-        self.phase = Phase.IDLE
-        self.title = ""
-        self.hint = ""
-        self.obstacle = DeviceState.NOT_ATTACHED  # why there is no usable scope, for Phase.ABSENT
-        self.devices: list[FoundDevice] = []
-        self._looking = False  # a search is under way
-        self._busy = False  # a scope is being connected
-        self._ignored: set[str] = set()  # not connected by itself until it is plugged in again
-        self._timer = QTimer(self)
-        self._timer.setInterval(self.INTERVAL_MS)
-        self._timer.timeout.connect(self._poll)
-        state.device_changed.connect(self._device_changed)
-
-    @property
-    def busy(self) -> bool:
-        return self._busy
-
-    def start(self) -> None:
-        """Look for a scope now and from time to time while none is connected."""
-        self.search()
-
-    def stop(self) -> None:
-        self._timer.stop()
-
-    def _set(self, phase: Phase, title: str = "", hint: str = "") -> None:
-        if (phase, title, hint) != (self.phase, self.title, self.hint):
-            self.phase, self.title, self.hint = phase, title, hint
-            self.changed.emit()
-
-    # -- searching -----------------------------------------------------------------------
-
-    def search(self) -> None:
-        """Look for scopes because the user wants one: earlier failures are forgotten."""
-        self._timer.start()
-        self._ignored.clear()
-        if not self._busy and self._instrument.device is None:
-            self._set(Phase.SEARCHING, "Looking for an oscilloscope…")
-            if not self._looking:
-                self._look()
-
-    def refresh_list(self) -> None:
-        """Update :attr:`devices` for a menu, whatever is connected."""
-        self._state.run_in_background(discovery.find_devices, self._list_ready, lambda _: None, owner=self)
-
-    def _list_ready(self, devices: list[FoundDevice]) -> None:
-        self.devices = devices
-        self.listed.emit()
-
-    def _poll(self) -> None:
-        waiting = self._instrument.device is None and not self._instrument.reconnecting
-        if waiting and not self._busy and not self._looking:
-            self._look()
-
-    def _look(self) -> None:
-        self._looking = True
-
-        def work() -> tuple[list[FoundDevice], Diagnosis | None]:
-            devices = discovery.find_devices()
-            return devices, None if any(d.state.usable for d in devices) else discovery.diagnose()
-
-        self._state.run_in_background(work, self._looked, self._search_failed, owner=self)
-
-    def _search_failed(self, error: Exception) -> None:
-        self._looking = False
-        if not self._busy:
-            self._set(Phase.FAILED, "The search for oscilloscopes failed.", str(error))
-
-    def _looked(self, outcome: tuple[list[FoundDevice], Diagnosis | None]) -> None:
-        self._looking = False
-        self.devices, diagnosis = outcome
-        usable = [d for d in self.devices if d.state.usable]
-        self._ignored &= {_identity(d) for d in usable}  # unplugged ones may come back
-        if self._busy or self._instrument.device is not None:
-            return  # the user was faster and has chosen one, or the demo mode
-        wanted = [d for d in usable if _identity(d) not in self._ignored]
-        last = self._state.preference(self.LAST_DEVICE, "")
-        if len(wanted) == 1:
-            self.connect(wanted[0])
-        elif wanted:
-            known = next((d for d in wanted if d.serial and d.serial == last), None)
-            if known is not None:
-                self.connect(known)
-            else:
-                self._set(
-                    Phase.CHOOSE, f"{len(wanted)} oscilloscopes are connected.", "Choose the one to use."
-                )
-        elif usable:
-            if self.phase is not Phase.FAILED:
-                self._set(
-                    Phase.RELEASED, f"The {usable[0].model} is not in use.", "Connect it to go on measuring."
-                )
-        elif diagnosis is not None:
-            self.obstacle = diagnosis.state
-            self._set(Phase.ABSENT, diagnosis.title, diagnosis.hint)
-            if diagnosis.state is DeviceState.LIBUSB_MISSING:
-                self._timer.stop()  # it will not appear by itself
-
-    # -- connecting ----------------------------------------------------------------------
-
-    def _begin_connecting(self) -> bool:
-        if self._busy:
-            self._state.message.emit("Please wait until the present connection is ready.", 5000)
-            return False
-        self._busy = True
-        return True
-
-    def connect(self, found: FoundDevice) -> None:
-        """Use ``found`` from now on and start acquiring."""
-        if not self._begin_connecting():
-            return
-        first = found.state is not DeviceState.READY
-        self._set(
-            Phase.CONNECTING,
-            f"Connecting to the {found.model}…",
-            "Its firmware is loaded, which takes about two seconds." if first else "",
-        )
-
-        def work() -> DeviceInfo:
-            device = discovery.open_device(found)
-            try:
-                info = self._instrument.connect(device)
-            except Exception:
-                device.close()
-                raise
-            self._instrument.run()
-            return info
-
-        self._state.run_in_background(work, self._connected, partial(self._connect_failed, found), owner=self)
-
-    def _connected(self, info: DeviceInfo) -> None:
-        self._busy = False
-        self._state.preferences.setValue(self.LAST_DEVICE, info.serial)
-        self._set(Phase.IDLE)
-        self._state.message.emit(f"Connected to the {info.model} {info.serial}".rstrip() + ".", 6000)
-
-    def _connect_failed(self, found: FoundDevice, error: Exception) -> None:
-        self._busy = False
-        self._ignored.add(_identity(found))
-        self._set(Phase.FAILED, str(error) or type(error).__name__, getattr(error, "hint", ""))
-
-    def connect_demo(self, scenario: str, done: Callable[[], None] | None = None) -> None:
-        """Use the demo device (if it is not in use yet) with the signals of ``scenario``."""
-        if not self._begin_connecting():
-            return
-        self._set(Phase.CONNECTING, "Starting the demo device…")
-        instrument = self._instrument
-
-        def work() -> None:
-            info = instrument.device_info
-            if info is None or not info.is_demo:
-                instrument.connect(discovery.open_device(FoundDevice("Demo device", is_demo=True)))
-            instrument.load_scenario(scenario)
-
-        def finished(_: None) -> None:
-            self._busy = False
-            self._set(Phase.IDLE)
-            if done is not None:
-                done()
-
-        def failed(error: Exception) -> None:
-            self._busy = False
-            self._set(Phase.FAILED, "The demo device cannot be used.", str(error))
-
-        self._state.run_in_background(work, finished, failed, owner=self)
-
-    def disconnect(self) -> None:
-        """Release the scope, or stop waiting for one that was unplugged."""
-        info = self._instrument.device_info
-        if info is not None and not info.is_demo:
-            self._ignored |= {name for name in (info.serial, info.location) if name}
-        after = self._after_disconnect
-        self._state.run_in_background(self._instrument.disconnect, after, after, owner=self)
-
-    def _after_disconnect(self, _: object) -> None:
-        self._set(Phase.ABSENT, "No oscilloscope is connected.", "The last waveform stays on the screen.")
-        if self._timer.isActive():
-            self._poll()
-
-    def _device_changed(self, info: DeviceInfo | None) -> None:
-        if info is not None and self.phase is not Phase.CONNECTING:
-            self._set(Phase.IDLE)
-        self.changed.emit()
-
-
-def _identity(found: FoundDevice) -> str:
-    """The serial number, or the USB port of a scope that has not told it yet."""
-    return found.serial or found.location
 
 
 # --------------------------------------------------------------------------------------
@@ -578,6 +362,7 @@ class StatusBar(QStatusBar):
     """Notes about the acquisition at the left, facts about signal path and speed at the right."""
 
     REFRESH_MS = 400
+    ANNOUNCE_S = 3.0  # in which announce() is joined with the next message
     HINT = "Space runs and stops, Enter takes a single record, F1 opens the manual"
 
     def __init__(self, state: AppState, parent: QWidget) -> None:
@@ -585,6 +370,7 @@ class StatusBar(QStatusBar):
         self._state = state
         self.channel = "CH1"
         self._skipped = 0.0
+        self._announcement, self._announced = "", 0.0
         self.setSizeGripEnabled(False)
         self.note = ElidedLabel()
         self.note.setContentsMargins(8, 0, 0, 0)
@@ -624,7 +410,17 @@ class StatusBar(QStatusBar):
         self.addPermanentWidget(box)
         return label
 
+    def announce(self, text: str) -> None:
+        """Tell something that happens on the way to what the user wants, whose own message must not hide it."""
+        self._announcement, self._announced = text, time.monotonic()
+        self._state.message.emit(text, 10_000)
+
     def _show_message(self, text: str, milliseconds: int) -> None:
+        note = self._announcement if time.monotonic() - self._announced < self.ANNOUNCE_S else ""
+        progress = text and not milliseconds  # another message follows
+        if note and text != note and not progress:
+            sentence = f"{text.rstrip('.')}. " if text else ""
+            text, milliseconds, self._announcement = sentence + note, 10_000, ""
         if text:
             self.showMessage(text, milliseconds)
         else:
@@ -699,14 +495,30 @@ class StatusBar(QStatusBar):
 
 
 def resolution(state: AppState, key: str, plan: Any) -> tuple[str, str]:
-    """What the converter resolves: short text and details for a tooltip (VRT-04)."""
+    """What the converter resolves: short text and details for a tooltip (VRT-04).
+
+    Of the record on the screen if the scope is stopped, else of the present settings.
+    """
     channel = state.settings.channel(key)
-    code = plan.range_of(key)
+    calibration = state.instrument.engine.calibration
     factor = abs(channel.scale) or 1.0
-    step = state.instrument.engine.calibration.volts_per_count(key, code) * factor
-    latest = state.latest
+    code = plan.range_of(key)
+    latest, record = state.latest, record_on_screen(state)
     trace = latest.frame.traces.get(key) if latest is not None else None
     bits = 8 + (trace.enob_gain if trace is not None else plan.bits_gained)
+    if record is not None:
+        if trace is None:
+            return f"{key} not recorded", f"{key} was off when the record on the screen was taken."
+        if not trace.lsb:
+            return f"{key} from a file", f"{key} did not come from the scope, so its resolution is not known."
+        code = min(RANGES, key=lambda c: abs(calibration.volts_per_count(key, c) * factor - trace.lsb))
+        if keeper_of(state).file:
+            step = format_si(trace.lsb, trace.unit, 3)
+            return (
+                f"{key} {step}/step, {bits:.3g} bit",
+                f"{key} is from a file. One step of its converter is {step}.",
+            )
+    step = calibration.volts_per_count(key, code) * factor
     span = format_compact(RANGES[code] * factor, channel.unit)
     text = f"{key} ±{span}, {format_si(step, channel.unit, 3)}/step, {bits:.3g} bit"
     details = (
@@ -747,6 +559,7 @@ class MainWindow(QMainWindow):
         self._fault: Exception | None = None  # why the acquisition ended
         self._stopping = False
         self._closed = False
+        self._known_mask: Any = None  # that _mask_changed() has seen last
         self._was_maximized = False
         self._panels_sized = False  # the panels at the bottom have the height that suits this window
         self._remote: Any = None  # SCPI server, see dialogs.preferences
@@ -756,6 +569,7 @@ class MainWindow(QMainWindow):
         self.setAcceptDrops(True)
         self.keys = KeyGuard(self)
         self.actions_ = ActionSet(self, state.preferences)
+        self.keeper = keeper_of(state)
         self.files = FileCommands(state, self)
         self.undo = UndoHistory(state, self)
         self.connector = Connector(state, self)
@@ -1135,6 +949,8 @@ class MainWindow(QMainWindow):
         for key in CHANNELS:
             s.watch(f"{key.lower()}.enabled", partial(self._channel_changed, key))
         s.settings_changed.connect(self._settings_changed)
+        s.mask_changed.connect(self._mask_changed)
+        self.keeper.swapped.connect(self._settings_swapped)
         self._save_timer = QTimer(self)
         self._save_timer.setSingleShot(True)
         self._save_timer.setInterval(self.AUTOSAVE_MS)
@@ -1209,8 +1025,21 @@ class MainWindow(QMainWindow):
         used = {path.split(".")[0].upper() for path in changed} & set(CHANNELS)
         if len(used) == 1 and len(changed) == 1:
             self.set_active_channel(used.pop())
+        self._save_soon()
+
+    def _save_soon(self) -> None:
         if not self.safe_mode and not self._closed:
             self._save_timer.start()
+
+    def _mask_changed(self, _counters: object) -> None:
+        mask = self.state.instrument.mask
+        if mask is not self._known_mask:  # else it is only a new count
+            self._known_mask = mask
+            self._save_soon()
+
+    def _settings_swapped(self, swap: Swap) -> None:
+        if swap.text:
+            self.status.announce(swap.text)
 
     def _update_undo(self) -> None:
         for key, text, word in (
@@ -1240,7 +1069,9 @@ class MainWindow(QMainWindow):
         elif instrument.device is not None:
             self._show_fault()
         elif connector.phase in (Phase.SEARCHING, Phase.CONNECTING):
-            self.banner.show_message("busy", connector.title, connector.hint, ())
+            self.banner.show_message(
+                "busy", connector.title, connector.hint, (demo,) if connector.slow else ()
+            )
         elif connector.phase is Phase.CHOOSE:
             choose = Choice("Choose scope", "List of the scopes", partial(self.open_dialog, "device"))
             self.banner.show_message("info", connector.title, connector.hint, (choose, demo))
@@ -1281,6 +1112,7 @@ class MainWindow(QMainWindow):
         if self.state.instrument.device is None:
             self.connector.search()
             return
+        self.keeper.back_to_live()
         try:
             call()
         except DeviceError as error:
@@ -1318,19 +1150,26 @@ class MainWindow(QMainWindow):
         action.setEnabled(False)
         self.state.message.emit("Looking for signals…", 0)
 
-        def finished(found: bool) -> None:
+        def work() -> tuple[bool, bool]:
+            with self.keeper.live() as back:
+                return self.state.instrument.autoset(), back
+
+        def finished(outcome: tuple[bool, bool]) -> None:
+            found, back = outcome
             action.setEnabled(True)
             text = "Auto set is done." if found else (
                 "No signal found on CH1 or CH2. Check the probe and its ground clip."
             )  # fmt: skip
-            self.state.message.emit(text, 4000 if found else 10_000)
+            if back:
+                text += " Probes and units are those from before the file."
+            self.state.message.emit(text, 4000 if found and not back else 10_000)
 
         def failed(error: Exception) -> None:
             action.setEnabled(True)
             self.state.message.emit("", 0)
             self._instrument_error(error)
 
-        self.state.run_in_background(self.state.instrument.autoset, finished, failed, owner=self)
+        self.state.run_in_background(work, finished, failed, owner=self)
 
     def clear_accumulated(self) -> None:
         """Forget averages, history, statistics and old traces on the screen."""
@@ -1522,10 +1361,10 @@ class MainWindow(QMainWindow):
         arguments = {**preset, **arguments}
         known = self._dialogs.get(name)
         if known is not None:
-            if not arguments:
+            # One that is in the middle of something, such as the setup of the driver, refuses to close.
+            if not arguments or not known.close():
                 _raise(known)
                 return known
-            known.close()
             self._dialogs.pop(name, None)
         try:
             dialog = load_object(target)(self.state, self, **arguments)
@@ -1607,7 +1446,10 @@ class MainWindow(QMainWindow):
         """Switch to the demo device with the signals of a scenario."""
         info = self.state.instrument.device_info
         if info is not None and not info.is_demo:
-            question = "The demo signals need the demo device. Release the oscilloscope and use it?"
+            question = (
+                "The demo signals need the demo device. Release the oscilloscope and use it? "
+                "Your settings come back when you connect the oscilloscope again."
+            )
             if QMessageBox.question(self, "Demo signals", question) != QMessageBox.StandardButton.Yes:
                 return
         self.connector.connect_demo(name, partial(self._scenario_loaded, name))
@@ -1656,6 +1498,9 @@ class MainWindow(QMainWindow):
         ``demo`` is the name of a scenario, or "" for the usual one.
         """
         self._start_services()
+        notice = paths.storage_notice()
+        if notice:
+            self.state.message.emit(notice, 20_000)
         if not self.safe_mode and self.state.preferences.value("welcome/show", True, bool):
             self.open_dialog("welcome")  # it remembers by itself that it was seen
         if path is not None:
@@ -1701,6 +1546,11 @@ class MainWindow(QMainWindow):
             log.warning("the last state cannot be read: %s", error)
         else:
             if saved.source != "default":
+                mask = unpack_mask(saved.extra)
+                if mask is None:
+                    saved.settings.mask.enabled = False  # there is nothing to test with
+                else:
+                    self.state.instrument.set_mask(mask)
                 # Nothing is connected yet, so this does not wait for a device.
                 self.state.instrument.apply_settings(saved.settings)
                 self.undo.clear()
@@ -1752,50 +1602,73 @@ class MainWindow(QMainWindow):
         self._started_timer.start(1500)
 
     def _autosave(self) -> None:
-        settings, store = self.state.settings, StateStore
+        own = self.keeper.own
         self.state.run_in_background(
-            lambda: store().save(settings),
+            lambda: _write_state(own),
             lambda _: None,
             lambda error: self.state.message.emit(f"The settings were not saved: {error}", 8000),
             owner=self,
         )
 
-    def save(self) -> None:
-        """Write settings and layout now.  Problems are logged: they must not keep the window open."""
+    def save(self) -> Exception | None:
+        """Write settings and layout now.  Returns what went wrong with the settings."""
         if self.safe_mode:
-            return
-        preferences = self.state.preferences
+            return None
+        preferences, problem = self.state.preferences, None
         try:
-            StateStore().save(self.state.settings)
+            _write_state(self.keeper.own)
         except Exception as error:
             log.warning("the state was not saved: %s", error)
+            problem = error
         if not self.isFullScreen():
             preferences.setValue(self._GEOMETRY, self.saveGeometry())
             preferences.setValue(self._LAYOUT, self.saveState(LAYOUT_VERSION))
         preferences.remove(self._STARTING)
         preferences.sync()
+        return problem
 
     def _may_close(self) -> bool:
-        """Ask before a recording to disk is cut short."""
-        if not any(getattr(dock.panel, "recording", False) for dock in self.docks.values()):
+        """Ask before work that takes a long time is cut short."""
+        panels = [dock.panel for dock in self.docks.values()]
+        if any(getattr(panel, "recording", False) for panel in panels):
+            question = "A recording is running. Finish the file and close the program?"
+        elif getattr(self.docks["bode"].panel, "running", False):
+            question = "A frequency response is being measured. Abort it and close the program?"
+        else:
             return True
-        question = "A recording is running. Finish the file and close the program?"
         return QMessageBox.question(self, APP_NAME, question) == QMessageBox.StandardButton.Yes
 
+    def _give_back_settings(self) -> None:
+        """End what works with borrowed settings: a sweep and dialogs."""
+        sweep = self.docks["bode"].panel
+        if getattr(sweep, "running", False):
+            sweep.shutdown()
+        for dialog in tuple(self._dialogs.values()):
+            dialog.close()
+
+    def _close_unsaved(self, problem: Exception) -> bool:
+        """Whether to close although the settings could not be saved."""
+        text = f"The settings were not saved. {problem} {getattr(problem, 'hint', '')}".rstrip()
+        buttons = QMessageBox.StandardButton
+        answer = QMessageBox.warning(self, APP_NAME, text, buttons.Close | buttons.Cancel, buttons.Close)
+        return answer != buttons.Cancel
+
     def closeEvent(self, event: QCloseEvent) -> None:
-        if not self._closed and not self._may_close():
-            event.ignore()
-            return
         if not self._closed:
+            if not self._may_close():
+                event.ignore()
+                return
+            self._give_back_settings()
+            problem = self.save()
+            if problem is not None and not self._close_unsaved(problem):
+                event.ignore()
+                return
             self._closed = True
             self._save_timer.stop()
             self._started_timer.stop()
             self.connector.stop()
-            self.save()
             if self._remote is not None:
                 self._remote.stop()
-            for dialog in tuple(self._dialogs.values()):
-                dialog.close()
         super().closeEvent(event)
 
     # -- events --------------------------------------------------------------------------
@@ -1855,6 +1728,10 @@ class MainWindow(QMainWindow):
         self.files.open_path(files[0])
         if len(files) > 1:
             self.state.message.emit(f"Only {files[0].name} is opened, one file at a time.", 8000)
+
+
+def _write_state(own: OwnState) -> None:
+    StateStore().save(own.settings, pack_mask(own.mask))
 
 
 def _dropped_files(event: QDropEvent) -> list[Path]:

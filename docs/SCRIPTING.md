@@ -35,9 +35,16 @@ print("Frequency:", scope.measure("freq", "CH1"), "Hz")
 * Values can be numbers or text with a unit: `scope.set("timebase.seconds_per_div", "200 us")`.
 * Results belong to the newest record. `scope.capture()` waits for a new one; after a change of settings the stopped
   record is computed again before the next result is returned.
-* When something is not possible you get a `ScopeError` whose text says why. The console marks the line.
+* `capture()` returns an average, an envelope or a set of segments when it is complete. That takes as long as the triggers
+  need, so give it time: `scope.capture(timeout=60)`.
+* When something is not possible you get a `ScopeError` whose text says why. The console marks the line. This is also
+  what happens when you press *Stop* or *Run* on the scope while a script waits in `capture()`: an old record is never
+  returned as a new one.
+* A bad value or a name that does not exist changes no setting at all, also if other settings in the same call are right.
 * *Stop* ends a script at its next Python instruction. Use `scope.sleep()` instead of `time.sleep()`, because a script
-  in `time.sleep()` only stops when that is over.
+  in `time.sleep()` only stops when that is over. To go on after an error, write `except ScopeError:`. A bare `except:`
+  also catches *Stop*, and the script ends half a second later. That is also the time that a `finally:` block has for
+  cleaning up.
 * Files without a folder in their name go to *Documents/Scope Studio 6022*, and with the command line to the current
   folder.
 * A script and the window work on the same oscilloscope: you see what the script does, and you can turn a knob
@@ -106,8 +113,10 @@ acquisition engine. Its analysis modules can be used directly, e.g. `scopestudio
 
 Wait for a trigger and return the new record. ScopeError if none comes within `timeout` seconds.
 
-In the trigger mode *auto* you get a record without a trigger after a moment; then `frame.triggered` is
-False.
+All samples are newer than the call. An average, an envelope or a set of segments is returned when it is
+complete; allow enough time for it. In the trigger mode *auto* you get a record without a trigger if not a
+single trigger comes for a moment; then `frame.triggered` is False. When somebody presses Stop or Run in the
+window meanwhile, or the scope is disconnected, you get a ScopeError and never an old record.
 
 **`scope.run()`**
 
@@ -128,6 +137,8 @@ Take a record now, without a trigger.
 **`scope.wait(timeout=5.0)`**
 
 Wait for the next record while the scope runs and return it.
+
+After `single()` it returns the record of that acquisition.
 
 **`scope.autoset()`**
 

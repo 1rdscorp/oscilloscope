@@ -111,7 +111,7 @@ def test_full_report(tmp_path):
     assert b"/Subtype /Image" not in data  # vectors only
     text = pdf_text(path)
     for part in ("Amplifier – 4 Ω load", "Jörg", "Hantek 6022BE", "Board C", "±5 mV at 25 °C", "<b>& more</b>",
-                 "Peak-peak", "4.010 V", "1.00000 kHz", "Page 1 of", "41 further items", "Time (ms), 1 ms/div",
+                 "Peak-peak", "4.010 V", "1.00000 kHz", "Page 1 of", "40 further items", "Time (ms), 1 ms/div",
                  "Trigger", "1 V/div", "Frequency (kHz)", "byte 59"):  # fmt: skip
         assert part in text, part
     assert "byte 60" not in text
@@ -189,14 +189,14 @@ def test_time_window_follows_the_screen():
     settings.timebase.seconds_per_div = 1e-3
     settings.trigger.position = 0.2
     traces = {"CH1": Trace("CH1", np.zeros(20_000), 1e-6, -5e-3)}
-    assert report._time_window(traces, settings, None, False) == (-2e-3, 8e-3)
-    assert report._time_window(traces, settings, (1.0, 2.0), False) == (1.0, 2.0)
-    start, stop = report._time_window(traces, settings, None, True)  # roll: the end of the record
-    assert (start, stop) == (pytest.approx(5e-3, abs=2e-6), pytest.approx(15e-3, abs=2e-6))
+    assert report._time_window(traces, settings, None) == (-2e-3, 8e-3)
+    assert report._time_window(traces, settings, (1.0, 2.0)) == (1.0, 2.0)
+    settings.timebase.view_offset_s = 7e-3  # moved along a stopped record
+    assert report._time_window(traces, settings, None) == (pytest.approx(5e-3), pytest.approx(15e-3))
     # Without settings, or with unrelated ones, a round graticule encloses the record.
     settings.timebase.seconds_per_div = 1.0
     for s in (None, settings):
-        start, stop = report._time_window(traces, s, None, False)
+        start, stop = report._time_window(traces, s, None)
         step = (stop - start) / 10
         assert step == pytest.approx(2.5e-3)
         assert start == pytest.approx(-5e-3)

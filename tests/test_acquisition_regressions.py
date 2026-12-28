@@ -597,7 +597,7 @@ def test_a_loss_does_not_wipe_the_roll_recording(bench):
     assert frame.overrun and frame["CH1"].duration == pytest.approx(trace.duration, abs=0.1)
     assert np.isnan(frame["CH1"].y).sum() == len(gap)
     b.apply(ch1={"volts_per_div": 0.5}, trigger={"position": 0.2})
-    assert b.engine.reprocess()["CH1"].t[-1] == pytest.approx(80, abs=0.1)
+    assert b.engine.reprocess()["CH1"].t[-1] == frame["CH1"].t[-1] == pytest.approx(50, abs=0.1)
 
 
 def test_a_request_to_the_scope_does_not_wipe_the_roll_recording(bench):

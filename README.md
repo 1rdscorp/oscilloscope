@@ -171,7 +171,8 @@ print("Frequency:", scope.measure("freq", "CH1"), "Hz")
 scope.save("trace.csv")
 ```
 
-**SCPI** over TCP, like a bench instrument. Switch it on in the preferences or start `scopestudio-cli scpi --demo`:
+**SCPI** over TCP, like a bench instrument. Switch it on in the preferences, or start `scopestudio-cli scpi --demo`, which
+sets the scope running too:
 
 ```python
 import socket
@@ -205,9 +206,14 @@ python -m pytest -n auto
 
 The tests need no scope and no display (`QT_QPA_PLATFORM=offscreen`). `scopestudio-cli self-test` checks an installation.
 
-`packaging\windows\build.ps1` builds the program folder, the installer and the portable ZIP on Windows; it needs
-[Inno Setup 6](https://jrsoftware.org/isinfo.php). GitHub Actions runs the same script, installs the result, runs its
-self-test and uninstalls it.
+`packaging\windows\build.ps1` builds the program folder, the installer and the portable ZIP on Windows. It needs 64-bit
+Python 3.13 and [Inno Setup 6](https://jrsoftware.org/isinfo.php). GitHub Actions runs the same script, installs the
+result, runs its self-test and uninstalls it.
+
+The build takes exactly the packages of `packaging/requirements-windows.txt` and checks their SHA-256 sums. To update them,
+run `python packaging/lock_requirements.py`, look at what changed, and build. The script also collects the licence texts of
+everything it packs; it stops and says what to do if one is missing. The actions in `.github/workflows/build.yml` are
+pinned to commits; `git ls-remote --tags https://github.com/actions/checkout` shows newer ones.
 
 ## Repository layout
 
@@ -217,7 +223,7 @@ self-test and uninstalls it.
 | `tests` | Tests; `tests/usbip` is a simulated scope on a USB/IP server |
 | `docs` | Documentation, and the scripts that make its tables, pictures and HTML |
 | `examples` | Python programs that use the scope |
-| `packaging` | PyInstaller, driver package, installer |
+| `packaging` | PyInstaller, pinned packages, licence texts, driver package, installer |
 | `PROMPT.md` | The specification |
 
 ## Documentation
@@ -241,6 +247,7 @@ This program stands on the work of others:
 * [libusb](https://libusb.info), [Qt](https://www.qt.io), [pyqtgraph](https://www.pyqtgraph.org),
   [NumPy](https://numpy.org) and [SciPy](https://scipy.org)
 
-[THIRD-PARTY.md](THIRD-PARTY.md) lists all components with their licences.
+[THIRD-PARTY.md](THIRD-PARTY.md) lists all components with their licences. The packages for Windows contain the complete
+texts, and the addresses of the source code, in the folder `licenses`.
 
 Hantek and Voltcraft are trademarks of their owners. This project is not affiliated with them and not endorsed by them.

@@ -32,11 +32,10 @@ from PySide6.QtWidgets import (
 )
 
 from scopestudio import APP_NAME
-from scopestudio.device.base import DeviceInfo
-from scopestudio.device.discovery import FoundDevice
 from scopestudio.device.transport import UsbBackend
 from scopestudio.ui import theme
-from scopestudio.ui.dialogs.device import DeviceDialog, SearchResult, connect_device, search_devices
+from scopestudio.ui.connector import Phase
+from scopestudio.ui.dialogs.device import DeviceDialog, connector_of
 from scopestudio.ui.dialogs.help import Dialog, Notice, label, scrolled
 from scopestudio.ui.dialogs.preferences import WELCOME_KEY
 from scopestudio.ui.state import AppState
@@ -163,8 +162,8 @@ class ChoiceButton(QPushButton):
 class WelcomeDialog(Dialog):
     """Shown at the first start; later from the Help menu as the safety notice.
 
-    ``choice`` is "scope", "demo", "driver" or "" when the window was closed.  The dialog connects the device
-    itself; the caller only has to show it::
+    ``choice`` is "scope", "demo", "driver" or "" when the window was closed.  The dialog has the device connected and
+    closes when that is done; the caller only has to show it::
 
         if WelcomeDialog.wanted(state.preferences):
             WelcomeDialog(state, window).show()
@@ -185,6 +184,7 @@ class WelcomeDialog(Dialog):
         self.setModal(True)
         self.choice = ""
         self._backend, self._platform = backend, platform
+        self.connector = connector_of(self, backend, platform)
         self.notice = Notice()
         content = QWidget()
         column = QVBoxLayout(content)
@@ -214,6 +214,7 @@ class WelcomeDialog(Dialog):
         self.device_button.clicked.connect(lambda: self._open_devices("devices"))
         self.device_button.hide()
         self.add_close_button()
+        self.connector.changed.connect(self._follow_connector)
 
     @staticmethod
     def wanted(preferences: QSettings) -> bool:
@@ -285,59 +286,52 @@ class WelcomeDialog(Dialog):
     def choose(self, choice: str) -> None:
         self.choice = choice
         self.chosen.emit(choice)
+        self.notice.clear()
         self.device_button.hide()
         if choice == "driver":
+            self._set_busy(False)
             self._open_devices("driver")
         elif choice == "demo":
-            self._set_busy(True)
             # The signal that the first steps talk about.
-            self._connect(FoundDevice("Demo device", is_demo=True), "Probe compensation")
-        elif self._has_scope():
-            self.accept()  # the main window was faster
+            self.connector.connect_demo("Probe compensation")
+            self._follow_connector()
         else:
-            self._set_busy(True)
-            self.notice.show_message("info", "Looking for the scope…")
-            self.run_in_background(
-                lambda: search_devices(self._backend, self._platform), self._searched, self._failed
-            )
+            if not self._ready():
+                self.connector.search()
+            self._follow_connector()
 
-    def _searched(self, result: SearchResult) -> None:
-        usable = next((d for d in result.devices if d.state.usable), None)
-        if usable is None:
-            self._set_busy(False)
-            self.notice.show_message("warn", result.diagnosis.title, result.diagnosis.hint)
-            self.device_button.show()
-            return
-        self.notice.show_message("info", f"Connecting to {usable.label}…", "This takes a few seconds.")
-        self._connect(usable)
-
-    def _has_scope(self) -> bool:
+    def _ready(self) -> bool:
+        """The device that was chosen is in use."""
         info = self.state.instrument.device_info
-        return info is not None and not info.is_demo
+        return not self.connector.busy and info is not None and info.is_demo == (self.choice == "demo")
 
-    def _connect(self, found: FoundDevice, scenario: str = "") -> None:
-        connect_device(
-            self.state,
-            found,
-            self.if_alive(self._connected),
-            self.if_alive(self._failed),
-            scenario=scenario,
-            backend=self._backend,
-        )
+    def _follow_connector(self) -> None:
+        """Show how far the wish of the user is, and close when it is fulfilled.
 
-    def _connected(self, _info: DeviceInfo) -> None:
-        self._set_busy(False)
-        self.accept()
-
-    def _failed(self, error: Exception) -> None:
-        self._set_busy(False)
-        self.notice.show_error(error)
-        self.device_button.show()
+        The main window may have been connecting the scope already before the button was pressed.
+        """
+        connector = self.connector
+        if self.choice not in ("scope", "demo") or not self.isVisible():
+            return
+        if self._ready():
+            self._set_busy(False)
+            self.accept()
+        elif connector.busy or connector.phase is Phase.SEARCHING:
+            self._set_busy(True)
+            self.device_button.hide()
+            self.notice.show_message("info", connector.title, connector.hint)
+        elif connector.phase is not Phase.IDLE:
+            self._set_busy(False)
+            kind = "error" if connector.phase is Phase.FAILED else "warn"
+            self.notice.show_message(kind, connector.title, connector.hint)
+            self.device_button.show()
 
     def _set_busy(self, busy: bool) -> None:
         self.progress.setVisible(busy)
-        for button in self.choices:
-            button.setEnabled(not busy)
+        # Who does not want to wait for the scope can take the demo mode instead.
+        self.scope_button.setEnabled(not busy)
+        self.driver_button.setEnabled(not busy)
+        self.demo_button.setEnabled(not busy or self.choice != "demo")
 
     def _open_devices(self, page: str) -> None:
         dialog = DeviceDialog(self.state, self, page=page, backend=self._backend, platform=self._platform)

@@ -4,8 +4,7 @@
 from __future__ import annotations
 
 import math
-from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import partial
 
 import numpy as np
@@ -322,34 +321,20 @@ class JitterPanel(SidebarPanel):
             "Let the ideal clock follow slow drift like a receiver with this loop bandwidth (0 to 1 MHz).\n"
             "Only the faster jitter remains. Off = clock of constant frequency"
         )
-        self.loop.setValue(self.state.preference("jitter/loop_hz", 0.0))
-        self.loop.valueChanged.connect(self._remember("jitter/loop_hz"))
-        section.add("Track drift", self.loop)
+        section.add("Track drift", self.state.bind(self.loop, "jitter.loop_hz"))
 
         self.mask_section = self.section("Eye mask")
         self.mask_on = QCheckBox()
         self.mask_on.setToolTip("Draw a hexagon in the middle of the eye and count the samples inside")
-        self.mask_on.setChecked(self.state.preference("jitter/eye_mask", False))
-        self.mask_on.clicked.connect(self._remember("jitter/eye_mask"))
-        self.mask_section.add("Check mask", self.mask_on)
+        self.mask_section.add("Check mask", self.state.bind(self.mask_on, "jitter.eye_mask"))
         self.mask_width, self.mask_height = (NumberField("%", 5.0, 100.0, step=5.0) for _ in range(2))
-        for field, key, name, what in (
-            (self.mask_width, "jitter/eye_mask_width", "Width", "the unit interval"),
-            (self.mask_height, "jitter/eye_mask_height", "Height", "the amplitude"),
+        for field, path, name, what in (
+            (self.mask_width, "jitter.eye_mask_width", "Width", "the unit interval"),
+            (self.mask_height, "jitter.eye_mask_height", "Height", "the amplitude"),
         ):
-            field.setValue(self.state.preference(key, 50.0))
             field.setToolTip(f"{name} of the mask, 5 to 100 % of {what}")
-            field.valueChanged.connect(self._remember(key))
+            field.valueChanged.connect(lambda percent, path=path: self.state.set(path, percent / 100))
             self.mask_section.add(name, field)
-
-    def _remember(self, key: str) -> Callable[[object], None]:
-        """Slot that stores a choice which is not part of the instrument settings."""
-
-        def store(value: object) -> None:
-            self.state.preferences.setValue(key, value)
-            self.evaluate()
-
-        return store
 
     def _build_main(self) -> None:
         self.facts = Facts(_JITTER_FACTS, sample="-000.00 MHz")
@@ -384,6 +369,8 @@ class JitterPanel(SidebarPanel):
     def _sync(self, *_: object) -> None:
         s = self.state.settings
         self.rate.setValue(1 / s.jitter.unit_interval_s if s.jitter.unit_interval_s > 0 else 0.0)
+        self.mask_width.setValue(100 * s.jitter.eye_mask_width)
+        self.mask_height.setValue(100 * s.jitter.eye_mask_height)
         is_eye = s.jitter.kind == "eye"
         self.pages.setCurrentIndex(1 if is_eye else 0)
         self.mask_section.setVisible(is_eye)
@@ -398,21 +385,22 @@ class JitterPanel(SidebarPanel):
     def evaluate(self) -> None:
         """Analyse the newest trace with the present settings."""
         result = self.state.latest
-        if result is None or not self.isVisible():
+        if result is None or not self.seen:
             return
         s = self.state.settings
         trace = result.frame.traces.get(s.jitter.source)
         if problem := trace_problem(self.state, s.jitter.source, trace):
+            self._job.cancel()
             self._show_report(JitterReport(note=problem))
             self._show_note(problem, "error")
             return
         mask = None
-        if self.mask_on.isChecked():
-            mask = EyeMaskSize(self.mask_width.value() / 100, self.mask_height.value() / 100)
-        settings = JitterSettings(s.jitter.source, s.jitter.kind, s.jitter.unit_interval_s)
+        if s.jitter.eye_mask:
+            mask = EyeMaskSize(s.jitter.eye_mask_width, s.jitter.eye_mask_height)
+        settings = replace(s.jitter)
         self._sampling = trace.dt
         self._job.submit(
-            partial(analyse, trace, settings, self.loop.value(), mask), self._show_report, self._failed
+            partial(analyse, trace, settings, settings.loop_hz, mask), self._show_report, self._failed
         )
 
     def _failed(self, error: Exception) -> None:

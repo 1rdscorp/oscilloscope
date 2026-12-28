@@ -29,12 +29,16 @@ from PySide6.QtWidgets import (
 )
 
 from scopestudio.ui import icons
+from scopestudio.ui.docks.base import Panel
 from scopestudio.ui.state import AppState
 from scopestudio.ui.widgets import action_button, set_role
 
 log = logging.getLogger(__name__)
 
 _DOCKS = "scopestudio.ui.docks"
+#: After one of these events, a panel may have come into view or gone out of it.  Qt moves a dock out of the window
+#: when another tab is chosen.
+_PLACING = frozenset({QEvent.Type.Move, QEvent.Type.Resize, QEvent.Type.Show, QEvent.Type.Hide})
 
 
 @dataclass(frozen=True)
@@ -229,7 +233,10 @@ class PanelDock(QDockWidget):
     def event(self, event: QEvent) -> bool:
         if self._guard is not None and self._guard(event):
             return True
-        return super().event(event)
+        handled = super().event(event)
+        if event.type() in _PLACING and isinstance(self.panel, Panel):
+            self.panel.check_view()
+        return handled
 
     def _visibility_changed(self, visible: bool) -> None:
         if visible and self.panel is None:

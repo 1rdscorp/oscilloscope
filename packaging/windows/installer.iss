@@ -9,6 +9,8 @@
 #define AppName "Scope Studio 6022"
 #define AppExe "ScopeStudio6022.exe"
 #define Root "..\.."
+; Where scope-driver.ps1 writes if it cannot write beside itself.
+#define SpareDriverLog "{win}\Logs\ScopeStudio6022-driver-setup.log"
 
 [Setup]
 AppId={{8F0B5C52-6022-4C1E-9E3A-2C3F1B7D6022}
@@ -63,6 +65,7 @@ Source: "{#Root}\dist\ScopeStudio6022\*"; DestDir: "{app}"; Flags: ignoreversion
 [InstallDelete]
 ; Files of an older version must not be mixed with the new ones.
 Type: filesandordirs; Name: "{app}\_internal"
+Type: filesandordirs; Name: "{app}\licenses"
 
 [Icons]
 Name: "{group}\{#AppName}"; Filename: "{app}\{#AppExe}"
@@ -81,10 +84,11 @@ Root: HKA; Subkey: "Software\Classes\ScopeStudio6022.Session\shell\open\command"
 Filename: "{app}\{#AppExe}"; Description: "{cm:LaunchProgram,{#AppName}}"; Flags: nowait postinstall skipifsilent runasoriginaluser
 
 [UninstallRun]
-Filename: "{sys}\WindowsPowerShell\v1.0\powershell.exe"; Parameters: "-NoProfile -NonInteractive -ExecutionPolicy Bypass -File ""{app}\driver\scope-driver.ps1"" -Action Uninstall"; Flags: runhidden waituntilterminated; RunOnceId: "RemoveDriver"
+Filename: "{sys}\WindowsPowerShell\v1.0\powershell.exe"; Parameters: "-NoProfile -NonInteractive -ExecutionPolicy Bypass -File ""{app}\driver\scope-driver.ps1"" -Action Uninstall"; Flags: runhidden waituntilterminated logoutput; RunOnceId: "RemoveDriver"
 
 [UninstallDelete]
 Type: files; Name: "{app}\driver\driver-setup.log"
+Type: files; Name: "{#SpareDriverLog}"
 
 [Code]
 var
@@ -94,6 +98,7 @@ procedure InstallDriver;
 var
   ResultCode: Integer;
   Started: Boolean;
+  DriverLog: String;
 begin
   WizardForm.StatusLabel.Caption := 'Installing the WinUSB driver ...';
   Started := Exec(ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'),
@@ -101,6 +106,9 @@ begin
     ExpandConstant('{app}\driver\scope-driver.ps1') + '" -Action Install',
     '', SW_HIDE, ewWaitUntilTerminated, ResultCode);
   Log(Format('Driver step: started=%d exit=%d', [Ord(Started), ResultCode]));
+  DriverLog := ExpandConstant('{#SpareDriverLog}');
+  if not FileExists(DriverLog) then
+    DriverLog := ExpandConstant('{app}\driver\driver-setup.log');
   if Started and (ResultCode = 3010) then
     RestartForDriver := True
   else if (not Started) or (ResultCode <> 0) then
@@ -108,7 +116,7 @@ begin
       IntToStr(ResultCode) + ').' + #13#10#13#10 +
       'Demo mode works without it. For real hardware, start the program and use ' +
       'Help > USB driver assistant.' + #13#10#13#10 +
-      'Details: ' + ExpandConstant('{app}\driver\driver-setup.log'),
+      'Details: ' + DriverLog,
       mbInformation, MB_OK, IDOK);
 end;
 
@@ -121,4 +129,22 @@ end;
 function NeedRestart: Boolean;
 begin
   Result := RestartForDriver;
+end;
+
+// Before the uninstaller deletes a shortcut, it asks the Windows shell to unpin it from the taskbar. Without a normal
+// desktop, as on build servers and in software distribution, the shell can take most of a minute for each answer, and
+// there nobody has pinned anything. A silent uninstall therefore deletes the shortcuts itself: for a shortcut that does
+// not exist any more, the shell is not asked. The names are those of the section [Icons].
+procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);
+begin
+  if (CurUninstallStep = usUninstall) and UninstallSilent then
+  try
+    DeleteFile(ExpandConstant('{group}\{#AppName}.lnk'));
+    DeleteFile(ExpandConstant('{group}\{#AppName} (demo, no hardware).lnk'));
+    DeleteFile(ExpandConstant('{group}\User manual.lnk'));
+    DeleteFile(ExpandConstant('{group}\{cm:UninstallProgram,{#AppName}}.lnk'));
+    DeleteFile(ExpandConstant('{autodesktop}\{#AppName}.lnk'));
+  except
+    Log('Shortcuts: ' + GetExceptionMessage);  // the uninstaller deletes them later
+  end;
 end;

@@ -14,6 +14,7 @@ from scopestudio.core.types import (
     AcqMode,
     Coupling,
     FilterKind,
+    Frame,
     RunState,
     ScopeSettings,
     TriggerMode,
@@ -24,6 +25,7 @@ from scopestudio.core.units import format_compact, format_si
 from scopestudio.instrument import AnalysisResult
 from scopestudio.trigger.engine import describe
 from scopestudio.ui import theme
+from scopestudio.ui.borrow import keeper_of
 from scopestudio.ui.state import AppState
 
 #: Run state -> (word for the display, colour field of the theme, explanation)
@@ -235,6 +237,19 @@ def trigger_text(settings: ScopeSettings) -> str:
     return describe(t, unit)
 
 
+def record_on_screen(state: AppState) -> Frame | None:
+    """The record that stays on the screen while the scope is stopped; None if new ones are coming."""
+    if state.latest is None or state.instrument.running or not state.latest.frame.traces:
+        return None
+    return state.latest.frame
+
+
+def record_size(frame: Frame) -> tuple[float, int]:
+    """Samples per second and samples per channel of a record."""
+    traces = [frame.traces[key] for key in CHANNELS if key in frame.traces] or list(frame.traces.values())
+    return traces[0].sample_rate, max(len(trace.y) for trace in traces)
+
+
 def samples_text(count: float) -> str:
     """Number of samples: "100 kS"."""
     return format_compact(float(f"{count:.3g}"), "S")
@@ -249,9 +264,11 @@ class InfoStrip(QWidget):
     def __init__(self, state: AppState, parent: QWidget | None = None) -> None:
         super().__init__(parent)
         self._state = state
+        self._keeper = keeper_of(state)
         self._clipped = dict.fromkeys(CHANNELS, "")
         self._bits = 0.0
         self._averages = 0
+        self._size = (0.0, 0)  # of the record that is on the screen
         self.channels = {key: Badge(key) for key in CHANNELS}
         self.time = Badge()
         self.sampling = Badge()
@@ -297,8 +314,11 @@ class InfoStrip(QWidget):
             if trace is not None and result.settings.channel(key).enabled:
                 clipped[key] = ("+" if trace.clipped_high else "") + ("−" if trace.clipped_low else "")
                 bits = max(bits, trace.enob_gain)
-        if (clipped, bits, result.frame.averages) != (self._clipped, self._bits, self._averages):
-            self._clipped, self._bits, self._averages = clipped, bits, result.frame.averages
+        record = record_on_screen(self._state)
+        size = record_size(record) if record is not None else (0.0, 0)
+        shown = clipped, bits, result.frame.averages, size
+        if shown != (self._clipped, self._bits, self._averages, self._size):
+            self._clipped, self._bits, self._averages, self._size = shown
             self.refresh()
 
     def refresh(self, *_: object) -> None:
@@ -355,13 +375,23 @@ class InfoStrip(QWidget):
             detail += f" {min(self._averages, s.acquisition.average_count)}/{s.acquisition.average_count}"
         if self._bits >= 0.05:
             detail += f", {8 + self._bits:.1f} bit"
-        rate = format_compact(plan.effective_rate, "S/s")
-        self.sampling.set_content(BadgeText("", f"{rate}  {samples_text(plan.record_samples)}", detail))
-        self.sampling.setToolTip(
-            f"Sample rate and record length per channel. The converter runs at "
-            f"{format_compact(plan.sample_rate, 'S/s')}.\n"
-            f"Mode: {MODE_NAMES[mode]}. Click for the acquisition controls."
-        )
+        planned = f"{format_compact(plan.effective_rate, 'S/s')}  {samples_text(plan.record_samples)}"
+        converter = f"converter runs at {format_compact(plan.sample_rate, 'S/s')}"
+        record, about_mode = record_on_screen(self._state), f"Mode: {MODE_NAMES[mode]}. "
+        if record is None:
+            main, explanation = planned, f"Sample rate and record length per channel. The {converter}."
+        else:
+            rate, count = record_size(record)
+            main = f"{format_compact(rate, 'S/s')}  {samples_text(count)}"
+            origin = "is stopped"
+            if self._keeper.file:
+                origin, detail, about_mode = "is stopped and shows a file", "File", ""
+            explanation = (
+                f"Sample rate and length of the record on the screen, per channel. The scope {origin}.\n"
+                f"Next run: {planned}, the {converter}."
+            )
+        self.sampling.set_content(BadgeText("", main, detail))
+        self.sampling.setToolTip(f"{explanation}\n{about_mode}Click for the acquisition controls.")
 
     # -- layout ------------------------------------------------------------------------
 

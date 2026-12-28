@@ -27,6 +27,7 @@ from PySide6.QtWidgets import (
 
 from scopestudio import audio
 from scopestudio.acquisition.planner import available_rates, gain_code
+from scopestudio.automation.scpi import AcquisitionEnded, Completion
 from scopestudio.core.types import (
     CHANNELS,
     H_DIVS,
@@ -34,16 +35,18 @@ from scopestudio.core.types import (
     VOLTS_PER_DIV,
     AcqMode,
     BodeSettings,
+    RunState,
     ScopeSettings,
     Trace,
     TriggerMode,
 )
 from scopestudio.core.units import format_si
-from scopestudio.device.base import DeviceError, DeviceNotFound
+from scopestudio.device.base import DeviceDisconnected, DeviceError, DeviceNotFound
 from scopestudio.dsp.bode import BodePoint, BodeResult, SweepPoint, measure_point, plan_sweep, sweep_duration
 from scopestudio.dsp.phase import estimate_frequency
 from scopestudio.instrument import Instrument
 from scopestudio.ui import theme
+from scopestudio.ui.borrow import Loan, borrow_settings
 from scopestudio.ui.docks.common import (
     AdaptiveSplitter,
     AnalysisPlot,
@@ -199,7 +202,10 @@ def better_scale(settings: ScopeSettings, channel: str, trace: Trace) -> float:
 
 
 class Sweep(QObject):
-    """Measures all points on a thread of its own and puts the scope back afterwards."""
+    """Measures all points on a thread of its own and puts the scope back afterwards.
+
+    All settings of the scope are changed through ``loan``, which knows those of the user.
+    """
 
     point_done = Signal(object, int, int)  # BodePoint, points done, points in total
     generator_wanted = Signal(float)  # the user has to set this frequency, then answer()
@@ -209,14 +215,20 @@ class Sweep(QObject):
     _MAX_TRIES = 4  # captures per point until the ranges fit
 
     def __init__(
-        self, instrument: Instrument, settings: BodeSettings, plan: list[SweepPoint], corner: float
+        self,
+        instrument: Instrument,
+        settings: BodeSettings,
+        plan: list[SweepPoint],
+        corner: float,
+        loan: Loan,
     ) -> None:
         super().__init__()
         self._instrument, self._settings, self._plan = instrument, settings, plan
         self._corner = corner  # of the simulated filter
+        self._loan = loan
+        self._completion = Completion(instrument)
         self._abort = threading.Event()
         self._manual: ManualSource | None = None
-        self._before: dict[str, Any] = {}
         self._thread = threading.Thread(target=self._run, name="sweep", daemon=True)
 
     def start(self) -> None:
@@ -248,9 +260,11 @@ class Sweep(QObject):
             log.info("sweep ended: %s", error)
             outcome: Callable[[], None] = partial(self.failed.emit, error)
         else:
-            outcome = partial(self.finished.emit, "Aborted." if self._abort.is_set() else "")
+            outcome = partial(self.finished.emit, "")
         finally:
             self._restore(source, was_running)
+        if self._abort.is_set():
+            outcome = partial(self.finished.emit, "Aborted.")
         outcome()
 
     def _open_source(self) -> Source:
@@ -264,35 +278,53 @@ class Sweep(QObject):
             return DemoSource(device, s.amplitude, self._corner)
         return SoundSource(s.sound_device, s.amplitude, max(p.frequency for p in self._plan))
 
-    def _change(self, changes: dict[str, Any]) -> None:
-        """Change scope settings and remember what they were."""
-        for path in changes:
-            self._before.setdefault(path, self._instrument.get(path))
-        self._instrument.update_many(changes)
-
     def _restore(self, source: Source | None, was_running: bool) -> None:
-        try:
-            if source is not None:
-                source.close()
-            if self._before:
-                self._instrument.update_many(self._before)
-            if was_running and self._instrument.device is not None:
-                self._instrument.run()
-        except Exception as error:
-            log.warning("the settings before the sweep could not be restored: %s", error)
+        """Give everything back.  What fails must not keep the rest from being done."""
+        steps = [self._completion.close, self._loan.give_back]
+        if source is not None:
+            steps.insert(0, source.close)
+        if was_running:
+            steps.append(self._instrument.run)  # if the scope is unplugged, as soon as it is back
+        for step in steps:
+            try:
+                step()
+            except Exception as error:
+                log.warning("after the sweep: %s", error)
+
+    @property
+    def _lost(self) -> bool:
+        instrument = self._instrument
+        return (
+            instrument.reconnecting or instrument.device is None or instrument.state is RunState.DISCONNECTED
+        )
+
+    def _capture(self, timeout: float) -> dict[str, Trace]:
+        """Traces of a fresh record.  Does not wait for a scope that is gone, or after an abort."""
+        attempts = 3
+        while True:
+            attempts -= 1
+            try:
+                result = self._completion.capture(timeout, lambda: self._lost or self._abort.is_set())
+                return result.frame.traces
+            except Exception as error:
+                if self._lost:
+                    raise _disconnected() from None
+                if not isinstance(error, AcquisitionEnded) or not attempts or self._abort.is_set():
+                    raise
+                log.debug("somebody has pressed Run or Stop, so this record is taken again: %s", error)
 
     def _measure(self, point: SweepPoint) -> BodePoint:
         s, instrument = self._settings, self._instrument
         channels = (s.reference, s.output)
-        self._change({f"{c.lower()}.enabled": True for c in channels})
-        capabilities = instrument.device.capabilities if instrument.device else None
-        if capabilities is None:
-            raise DeviceNotFound("The oscilloscope was disconnected.", "Connect it and start again.")
-        rates = available_rates(instrument.settings, capabilities)
-        self._change(capture_settings(point, rates))
+        self._loan.change({f"{c.lower()}.enabled": True for c in channels})
+        device = instrument.device
+        if device is None:
+            raise _disconnected()
+        rates = available_rates(instrument.settings, device.capabilities)
+        self._loan.change(capture_settings(point, rates))
         for _ in range(self._MAX_TRIES):
-            frame = instrument.capture(timeout=3 * point.capture_s + 5).frame
-            traces = [frame.traces[c] for c in channels]
+            found = self._capture(3 * point.capture_s + 5)
+            traces = [found[c] for c in channels]
             scales = {}
             for channel, trace in zip(channels, traces, strict=True):
                 scale = better_scale(instrument.settings, channel, trace)
@@ -302,13 +334,20 @@ class Sweep(QObject):
                     scales[f"{channel.lower()}.volts_per_div"] = scale
             if not scales or self._abort.is_set():
                 break
-            self._change(scales)
+            self._loan.change(scales)
         frequency = point.frequency
         if s.external_source:
             # What the generator really delivers counts, not what the user was asked for.
-            found = estimate_frequency(traces[0].y, traces[0].dt)
-            frequency = found if math.isfinite(found) and found > 0 else frequency
+            real = estimate_frequency(traces[0].y, traces[0].dt)
+            frequency = real if math.isfinite(real) and real > 0 else frequency
         return measure_point(*traces, frequency)
+
+
+def _disconnected() -> DeviceDisconnected:
+    return DeviceDisconnected(
+        "The oscilloscope was disconnected, so the sweep has ended.",
+        "Plug it in again and start a new sweep.",
+    )
 
 
 def estimated_duration(settings: BodeSettings) -> float:
@@ -834,7 +873,8 @@ class BodePanel(SidebarPanel):
             self._say(str(error), "error")
             return
         self.result = BodeResult()
-        self._sweep = sweep = Sweep(self.state.instrument, settings, plan, self.corner.value())
+        loan = borrow_settings(self.state)
+        self._sweep = sweep = Sweep(self.state.instrument, settings, plan, self.corner.value(), loan)
         sweep.point_done.connect(self._point_done)
         sweep.generator_wanted.connect(self._generator_wanted)
         sweep.finished.connect(self._finished)

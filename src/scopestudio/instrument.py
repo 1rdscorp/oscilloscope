@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import enum
 import logging
+import math
 import re
 import threading
 import time
@@ -28,6 +29,7 @@ import numpy as np
 
 from scopestudio.acquisition.autoset import run_autoset
 from scopestudio.acquisition.engine import AcquisitionEngine
+from scopestudio.acquisition.stored import follow_settings
 from scopestudio.core import types as T
 from scopestudio.decoders import check_decoder, run_decoder
 from scopestudio.decoders.base import Annotation
@@ -49,10 +51,19 @@ from scopestudio.io import paths
 log = logging.getLogger(__name__)
 
 EVENTS = ("result", "state", "settings", "error", "device", "references", "mask", "mask_fail")
-#: Changing one of these makes averaged spectra start again; a changed frequency grid does so by itself.
-_SPECTRUM_AVERAGE_SETTINGS = tuple(
-    f"spectrum.{name}" for name in ("average", "average_count", "window", "fft_size", "sources", "remove_dc")
+#: Settings that only choose which part of a record is looked at, and how.
+_VIEW = ("display", "cursors", "timebase.view_offset_s", "timebase.zoom_")
+#: Other settings that change neither the samples nor the measured values.
+_COSMETIC = re.compile(
+    r"(ch\d|math\.\d)\.(label|color|position_div)|math\.\d\.units_per_div|acquisition\.history_depth"
 )
+#: Settings that decide how records are taken; one that exists stays as it is while the scope is running.
+_FOR_THE_NEXT = {"timebase", "trigger", "acquisition", "device"}
+#: Fewer samples than this do not tell what a waveform looks like.
+MIN_GATED_SAMPLES = 10
+#: Seconds that a running scope gets to deliver a record with changed settings before the one on display
+#: is computed again, while triggers come and while the scope waits for one.
+_PATIENCE, _PATIENCE_ARMED = 0.5, 0.1
 _LONG_TRANSFORM = 0.03  # s; slower spectra are computed beside the live display
 _DEAD = (T.RunState.DISCONNECTED, T.RunState.ERROR)
 _RUNNING = (T.RunState.ARMED, T.RunState.TRIGGERED, T.RunState.AUTO, T.RunState.ROLL)
@@ -75,12 +86,31 @@ class MaskCounters:
         return self.passed + self.failed
 
 
+class _Again(enum.IntEnum):
+    """What has to be done again with the record on display; everything includes what stands above it."""
+
+    NOTHING = 0
+    MEASURE = 1  # the measured part has changed
+    ANALYSE = 2  # something that is computed from the traces
+    PROCESS = 3  # the traces themselves, from the samples if they still exist
+
+
+@dataclass(frozen=True)
+class _Source:
+    """A record that can be analysed again when settings change."""
+
+    frame: T.Frame
+    made: T.ScopeSettings | None  # what its traces fit to
+    own: bool  # it is the engine's newest one, which may still have the samples
+
+
 @dataclass
 class AnalysisResult:
     """A frame with everything that was computed from it.
 
     ``frame.traces`` includes the MATH and REF traces.  It may also hold a channel that is switched off
     but used by math, a decoder or a measurement: views must check ``settings.channel(key).enabled``.
+    ``frame.settings`` differ from ``settings`` where a stored record could not follow a change.
     """
 
     frame: T.Frame
@@ -90,7 +120,11 @@ class AnalysisResult:
     quality: dict[str, SpectralQuality] = field(default_factory=dict)
     annotations: list[list[Annotation]] = field(default_factory=list)  # one list per DecoderSettings
     mask: MaskResult | None = None
-    errors: dict[str, str] = field(default_factory=dict)  # "MATH1" -> message, "decoder0" -> message
+    errors: dict[str, str] = field(default_factory=dict)  # "MATH1", "decoder0", "CH1" -> message
+    #: What to know about the measurements of a trace ("CH1") and about the mask test ("mask").
+    notes: dict[str, str] = field(default_factory=dict)
+    stored: bool = False  # put on display by show_frame(): takes no part in statistics and averages
+    repeated: bool = False  # the record was on display before, but settings or references have changed
     duration_s: float = 0.0
 
 
@@ -110,12 +144,16 @@ class Instrument:
         self._stats: dict[tuple[str, str, str], RunningStats] = {}
         self._averagers: dict[str, SpectrumAverager] = {}
         self._averaged: dict[str, Spectrum] = {}
+        self._averaged_with: Any = None  # settings that all spectra in the averages have in common
         self._restart_averages = False
         self._averaged_seq = -1
         self._counted_seq = -1
-        self._shown: T.Frame | None = None  # a frame that did not come from the device is on display
-        self._mailbox: T.Frame | None = None
-        self._recompute = False  # the mailbox asks for the stopped record with the present settings
+        self._shown: _Source | None = None  # what show_frame() has put on display
+        self._source: _Source | None = None  # what ``last`` was computed from
+        self._taken: T.ScopeSettings | None = None  # with which that was recorded
+        self._mailbox: _Source | None = None
+        self._again = _Again.NOTHING
+        self._again_at = 0.0  # monotonic time
         self._posted = 0  # number of the frame or request that was put into the mailbox last
         self._wake = threading.Condition()
         self._closing = False
@@ -132,6 +170,8 @@ class Instrument:
         self._start = "run"  # how the acquisition was started last, "run" or "single"
         self._wanted = False  # it has neither been stopped nor come to its end
         self._seen = T.RunState.DISCONNECTED  # state that was reported last
+        #: Called at the start of :meth:`autoset`, which reads the settings before anything is reported.
+        self.before_autoset: Callable[[], object] | None = None
         self.engine = AcquisitionEngine(self._on_acquired, self._on_state, self._on_error)
         self.engine.update_settings(self._settings)
         self._worker = threading.Thread(target=self._analysis_loop, name="analysis", daemon=True)
@@ -258,12 +298,19 @@ class Instrument:
         """The device was unplugged and is awaited."""
         return self._reconnecting is not None
 
-    def _device_lost(self) -> None:
+    def _claim_loss(self) -> threading.Event | None:
+        """The first one to report that the scope is gone gets the event that ends the reconnection."""
         with self._lock:
+            if self.device is None or self._reconnecting is not None:
+                return None
+            self._reconnecting = threading.Event()
+            return self._reconnecting
+
+    def _device_lost(self, give_up: threading.Event) -> None:
+        with self._lock:
+            if self._reconnecting is not give_up:
+                return  # given up already
             device, self.device = self.device, None
-            if device is None:
-                return
-            give_up = self._reconnecting = threading.Event()
             thread = threading.Thread(
                 target=self._reconnect, args=(device, give_up), name="reconnect", daemon=True
             )
@@ -338,13 +385,24 @@ class Instrument:
         self._begin("single")
 
     def _begin(self, start: str) -> None:
-        self._shown = None
+        self._leave_record()
         self._await_report_of_stop()
         with self._lock:
             self._start, self._wanted = start, True
             waiting = self._reconnecting is not None
         if not waiting:
             self._launch()
+
+    def _leave_record(self) -> None:
+        """The next record takes the place of the one on display, around its own trigger."""
+        self._shown = None
+        with self._lock:
+            if not self._settings.timebase.view_offset_s:
+                return
+            self._settings = self._settings.copy()
+            self._settings.timebase.view_offset_s = 0.0
+        self.engine.update_settings(self._settings)
+        self._emit("settings", {"timebase.view_offset_s"})
 
     def _await_report_of_stop(self) -> None:
         """Let a stop that has just happened be reported first; its report would cancel the new start."""
@@ -368,7 +426,8 @@ class Instrument:
                 self._wanted = False  # a state from before the stop may have been reported meanwhile
 
     def force_trigger(self) -> None:
-        self._shown = None
+        if not self.running:
+            self._leave_record()
         with self._lock:
             waiting = self._reconnecting is not None
             if not (self._wanted if waiting else self.running):
@@ -386,10 +445,17 @@ class Instrument:
         self.engine.stop()
         before = self.acquisition
         self.single()
+
+        def ended() -> bool:
+            return self.completed_since(before) is not None or not self.pending
+
         with self._result_ready:
-            if self._result_ready.wait_for(lambda: self.completed_since(before) is not None, timeout):
+            in_time = self._result_ready.wait_for(ended, timeout)
+            if self.completed_since(before) is not None:
                 return self.last
         self.stop()
+        if in_time:
+            raise TimeoutError("The acquisition was stopped before there was a record.")
         raise TimeoutError(f"no trigger within {timeout:g} s")
 
     @property
@@ -431,13 +497,21 @@ class Instrument:
         self.update_many({path: value})
 
     def update_many(self, changes: dict[str, Any]) -> None:
-        """Change several settings as one step.  Raises KeyError for unknown paths, ValueError for bad values."""
+        """Change several settings as one step.  Raises KeyError for unknown paths, ValueError for bad values.
+
+        Numbers beyond the :data:`~.core.types.LIMITS` of a setting are moved to the nearest limit.
+        """
         with self._lock:
-            new = self._settings.copy()
-            changed = set()
+            old, new = self._settings, self._settings.copy()
             for path, value in changes.items():
-                if _assign(new, path, value):
-                    changed.add(path)
+                _assign(new, path, value)
+            new = new.copy()  # applies the limits, and keeps no reference to objects of the caller
+            lost = [
+                path for path, value in changes.items() if value is not None and _value(new, path) is None
+            ]
+            if lost:
+                raise ValueError(f"{lost[0]} cannot be {changes[lost[0]]!r}")
+            changed = {path for path in changes if _value(old, path) != _value(new, path)}
             if not changed:
                 return
             self._settings = new
@@ -450,18 +524,38 @@ class Instrument:
         self._settings_changed({"*"})
 
     def _settings_changed(self, paths: set[str]) -> None:
-        prefixes = {p.split(".")[0] for p in paths}
+        changes = {p for p in paths if not p.startswith(_VIEW)}
+        prefixes = {p.partition(".")[0] for p in changes if not _COSMETIC.fullmatch(p)}
+        gate_moved = self._moves_gate(paths)
         if prefixes & {"*", "ch1", "ch2", "timebase", "math", "analysis", "acquisition"}:
             self.reset_statistics()
-        if paths & {"*", *_SPECTRUM_AVERAGE_SETTINGS}:
-            self._restart_averages = True
+        elif gate_moved and (self.running or self._settings.analysis.gate != "screen"):
+            self.reset_statistics()  # its values belong to another part of the waveform
         if prefixes & {"*", "device"}:
             self._apply_device_settings(paths)
         self.engine.update_settings(self._settings)
         self._watch_mask()
         self._emit("settings", paths)
-        if not self.running and prefixes - {"display", "cursors"}:
+        if changes and not (self.running and {p.partition(".")[0] for p in changes} <= _FOR_THE_NEXT):
             self.reprocess()
+        elif gate_moved:
+            self._ask(_Again.MEASURE)
+
+    def _gate_in_effect(self, settings: T.ScopeSettings | None = None) -> str:
+        s = settings or self._settings
+        no_zoom = s.analysis.gate == "zoom" and not s.timebase.zoom_enabled
+        return "screen" if no_zoom else s.analysis.gate
+
+    def _moves_gate(self, paths: set[str]) -> bool:
+        """Does a change of ``paths`` choose another part of the record for the measurements?"""
+        if "timebase.zoom_enabled" in paths:
+            return self._settings.analysis.gate == "zoom"
+        borders = {
+            "cursors": {"cursors", "cursors.t1", "cursors.t2"},
+            "zoom": {"timebase.zoom_center", "timebase.zoom_seconds_per_div"},
+            "screen": {"timebase.view_offset_s", "timebase.seconds_per_div", "trigger.position"},
+        }
+        return bool(paths & borders.get(self._gate_in_effect(), set()))
 
     def _apply_device_settings(self, paths_changed: set[str]) -> None:
         device, wanted = self.device, self._settings.device
@@ -472,6 +566,8 @@ class Instrument:
                 self.engine.call_device(lambda device: device.apply_settings(wanted))
             if paths_changed & {"*", "device.cal_frequency_hz"} and device.capabilities.cal_output:
                 self.engine.call_device(lambda device: device.set_cal_frequency(wanted.cal_frequency_hz))
+        except DeviceDisconnected as error:
+            log.debug("the engine reports it: %s", error)
         except Exception as error:
             self._on_error(error)
 
@@ -479,28 +575,61 @@ class Instrument:
         """Compute what is on display again with the current settings.  Returns at once.
 
         This happens on the analysis thread, where many changes in a row, as from a turned knob, become one.
+        While the scope is running the next record does it, unless it waits for a trigger.
         """
-        if self._shown is not None:
-            self._on_frame(self._shown)
-            return
+        self._ask(_Again.PROCESS)
+
+    def _ask(self, again: _Again) -> None:
         with self._wake:
-            self._recompute = True
+            due = time.monotonic()
+            if self.running:
+                due += _PATIENCE_ARMED if self.state is T.RunState.ARMED else _PATIENCE
+            self._again_at = min(due, self._again_at) if self._again else due
+            self._again = max(again, self._again)
             self._posted += 1
             self._wake.notify()
 
-    def show_frame(self, frame: T.Frame) -> None:
-        """Analyse and publish a frame that did not come from the device: history, session, import.
+    @property
+    def shown(self) -> T.Frame | None:
+        """What is on display if :meth:`show_frame` has put it there, None if it is the scope's own record."""
+        source = self._shown or self._source
+        return source.frame if source is not None and not source.own else None
 
-        It stays on display, whatever settings change, until the next acquisition.  Its REF traces
-        become references.
+    @property
+    def record_settings(self) -> T.ScopeSettings | None:
+        """The settings with which the record on display was taken: sample rate, input ranges and so on.
+
+        They stay the same when settings are changed after a stop.  None without a record and for a file
+        that does not tell.
         """
-        self._shown = frame
+        return self._taken
+
+    def show_frame(self, frame: T.Frame) -> None:
+        """Analyse and publish a frame that is not the newest one of the device: history, session, import.
+
+        It stays on display until the next acquisition.  Its channels follow later changes of the channel
+        settings like those of a stopped record, see :mod:`.acquisition.stored`.  The newest frame of the
+        history is the stopped record itself, so that one comes back.  REF traces become references.
+        """
+        # Files that do not tell their settings fit those that are chosen for them.
+        made = frame.settings
+        if made is None:
+            made = self._settings.copy()
+            for key in T.CHANNELS:
+                made.channel(key).coupling, made.channel(key).filter = T.Coupling.DC, T.FilterSettings()
+        source = self._shown = _Source(frame, made, own=False)
         self.stop()
         for key, trace in frame.traces.items():
             if key.startswith("REF"):
                 self.references[key] = trace
                 self._emit("references", key)
-        self._on_frame(frame)
+        if not self.engine.holds(frame):
+            self._post(source)
+            return
+        self._shown = None
+        self._post(replace(source, own=True))
+        if frame.averages == 1 and frame.segments == 1:
+            self.reprocess()  # there is more than this frame shows
 
     def show_session(self, settings: T.ScopeSettings, frame: T.Frame | None, references: dict[str, T.Trace],
                      history: Iterable[T.Frame] = ()) -> None:  # fmt: skip
@@ -523,7 +652,8 @@ class Instrument:
 
     def autoset(self) -> bool:
         """Find a useful setup for the connected signals and run.  False if no signal was found."""
-        self._shown = None
+        if self.before_autoset is not None:
+            self.before_autoset()
         outcome = run_autoset(self.engine, self._settings)
         self.apply_settings(outcome.settings)
         self.run()
@@ -565,7 +695,7 @@ class Instrument:
 
     def _count_mask(self, frame: T.Frame) -> None:
         mask, s = self.mask, self._settings
-        if mask is None:
+        if mask is None or not _is_tested(frame, frame.settings or s):
             return
         source = s.mask.source
         try:
@@ -628,8 +758,7 @@ class Instrument:
         return peak / 3 or 1.0
 
     def _refresh(self) -> None:
-        if not self.running and self.last is not None:
-            self._on_frame(self.last.frame)
+        self._ask(_Again.ANALYSE)
 
     # -- analysis --------------------------------------------------------------------------
 
@@ -655,10 +784,13 @@ class Instrument:
 
     def analyze(self, frame: T.Frame) -> AnalysisResult:
         """Compute everything the settings ask for.  Runs on the caller's thread."""
+        return self._analyze(_Source(frame, frame.settings, own=True))
+
+    def _analyze(self, source: _Source) -> AnalysisResult:
         started = time.perf_counter()
         s = self._settings
+        frame, errors = self._followed(source, s)
         traces = {k: v for k, v in frame.traces.items() if k in T.CHANNELS}
-        errors: dict[str, str] = {}
         for key, trace in self.references.items():
             setting = s.references[int(key[-1]) - 1]
             if setting.visible:
@@ -667,7 +799,9 @@ class Instrument:
             computed = math_channels.evaluate_all(s.math, traces)
             traces.update(computed.traces)
             errors.update(computed.errors)
-        result = AnalysisResult(frame=replace(frame, traces=traces, settings=s), settings=s, errors=errors)
+        result = AnalysisResult(
+            frame=replace(frame, traces=traces), settings=s, errors=errors, stored=not source.own
+        )
         self._run_step(errors, "measurements", self._measure, result)
         if s.spectrum.enabled:
             self._run_step(errors, "spectrum", self._transform, result)
@@ -679,6 +813,18 @@ class Instrument:
             self._run_step(errors, "mask", self._test_mask, result)
         result.duration_s = time.perf_counter() - started
         return result
+
+    def _followed(self, source: _Source, settings: T.ScopeSettings) -> tuple[T.Frame, dict[str, str]]:
+        """The channels of a record under ``settings``, and what cannot follow."""
+        if source.made is None:
+            return replace(source.frame, settings=settings), {}
+        frame, problems = follow_settings(source.frame, source.made, settings)
+        if problems and source.own:
+            # It was on its way when the settings changed; its samples are still there.
+            again = self.engine.reprocess()
+            if again is not None and again.seq >= frame.seq and again.settings is not None:
+                frame, problems = follow_settings(again, again.settings, settings)
+        return frame, problems
 
     @staticmethod
     def _run_step(errors: dict[str, str], name: str, step: Callable, *args: Any) -> None:
@@ -694,36 +840,70 @@ class Instrument:
 
     def gated_traces(self, frame: T.Frame, settings: T.ScopeSettings | None = None) -> dict[str, T.Trace]:
         """The part of every trace that measurements look at."""
-        s = settings or self._settings
-        gate = s.analysis.gate
+        return self._gated(frame, settings or self._settings)[0]
+
+    def _gated(self, frame: T.Frame, s: T.ScopeSettings) -> tuple[dict[str, T.Trace], dict[str, str]]:
+        """The measured part of every trace, and a note where that is not simply what the gate says.
+
+        A single sample has no amplitude, and how many of them fall into a very short window depends on
+        chance.  So a screen that shows only a few samples, or none, is replaced by the whole record.
+        Cursors and zoom window are meant as they are.
+        """
+        gate = self._gate_in_effect(s)
         if gate == "record":
-            return frame.traces
+            return frame.traces, {}
         if gate == "cursors":
-            window = sorted((s.cursors.t1, s.cursors.t2))
-        elif gate == "zoom" and s.timebase.zoom_enabled:
+            start, stop = sorted((s.cursors.t1, s.cursors.t2))
+        elif gate == "zoom":
             half = s.timebase.zoom_seconds_per_div * T.H_DIVS / 2
-            window = [s.timebase.zoom_center - half, s.timebase.zoom_center + half]
+            start, stop = s.timebase.zoom_center - half, s.timebase.zoom_center + half
         else:
             span = s.timebase.seconds_per_div * T.H_DIVS
-            window = [-span * s.trigger.position, span * (1 - s.trigger.position)]
-            if frame.roll:
-                return frame.traces
-        gated = {key: trace.slice(*window) for key, trace in frame.traces.items()}
-        # A frame from a file or another timebase may lie completely outside the window.
-        return {key: part if len(part.y) else frame.traces[key] for key, part in gated.items()}
+            start = s.timebase.view_offset_s - span * s.trigger.position
+            stop = start + span
+        parts, notes = {}, {}
+        for key, trace in frame.traces.items():
+            part = trace.slice(start, stop)
+            few = (stop - start) * (1 + 1e-9) < MIN_GATED_SAMPLES * trace.dt
+            if gate == "screen" and (few or len(part.y) < min(MIN_GATED_SAMPLES, len(trace.y))):
+                part, reason = trace, "holds only a few samples of" if few else "does not show"
+                notes[key] = f"The screen {reason} {key}, so the whole record is measured."
+            elif stop < trace.t0 or start > trace.t0 + trace.duration:
+                borders = "cursors are" if gate == "cursors" else "zoom window is"
+                notes[key] = f"The {borders} outside of the record, so nothing is measured."
+            elif few:
+                place = "between the cursors" if gate == "cursors" else "in the zoom window"
+                count, effect = f"Fewer than {MIN_GATED_SAMPLES} samples lie", "the values are rough"
+                if not len(part.y):
+                    count, effect = "No sample lies", "nothing is measured"
+                notes[key] = f"{count} {place}, so {effect}."
+            parts[key] = part
+        return parts, notes
 
     def _measure(self, result: AnalysisResult) -> None:
         s = result.settings
         requests = [r for r in s.measurements if r.enabled and r.kind in REGISTRY]
+        traces, notes = self._gated(result.frame, s)
+        result.notes |= notes
         # The same frame comes again after a stop and after every change of a display setting.
-        fresh = result.frame.seq != self._counted_seq
-        values = measure_many(requests, self.gated_traces(result.frame, s), thresholds=self._thresholds())
+        fresh = not result.stored and result.frame.seq > self._counted_seq
+        values = measure_many(requests, traces, thresholds=self._thresholds())
         for request, value in zip(requests, values, strict=True):
             stats = self._stats.setdefault((request.kind, request.source, request.source2), RunningStats())
             if s.analysis.statistics and fresh:
                 stats.add(value)
             result.measurements.append(MeasurementValue(request, value, stats))
-        self._counted_seq = result.frame.seq
+        if not result.stored:
+            self._counted_seq = result.frame.seq
+
+    def _measured_again(self, last: AnalysisResult) -> AnalysisResult:
+        """``last`` with the measurements of another part of the same traces."""
+        s = self._settings
+        result = replace(last, settings=s, measurements=[], notes={}, errors=dict(last.errors))
+        result.notes |= {key: text for key, text in last.notes.items() if key == "mask"}
+        result.errors.pop("measurements", None)
+        self._run_step(result.errors, "measurements", self._measure, result)
+        return result
 
     def _transform(self, result: AnalysisResult) -> None:
         """Spectra of the frame; while running and if they take long, the latest finished ones."""
@@ -743,27 +923,29 @@ class Instrument:
         s = result.settings.spectrum
         spectra: dict[str, Spectrum] = {}
         qualities: dict[str, SpectralQuality] = {}
+        averaging = s.average != "off" and not result.stored
+        alike = _averaged_alike(result.settings) if s.average != "off" else None
         with self._spectrum_lock:
-            if self._restart_averages:
-                self._restart_averages = False
+            if not result.stored and (self._restart_averages or alike != self._averaged_with):
+                self._restart_averages, self._averaged_with = False, alike
                 self._averagers.clear()
-            fresh = result.frame.seq != self._averaged_seq
+            fresh = result.frame.seq > self._averaged_seq
             for key in s.sources:
                 trace = result.frame.traces.get(key)
                 if trace is None or len(trace.y) < 16:
                     continue
                 spectrum = compute_spectrum(trace, s, remove_mean=s.remove_dc)
-                if s.average != "off":
+                if averaging:
                     averager = self._averagers.get(key)
-                    if averager is None:
-                        averager = self._averagers[key] = SpectrumAverager(s.average, s.average_count)
-                        fresh = True
-                    if fresh:
-                        self._averaged[key] = averager.add(spectrum)
-                    spectrum = self._averaged[key]
+                    if fresh or averager is None:
+                        averager = averager or SpectrumAverager(s.average, s.average_count)
+                        self._averagers[key], self._averaged[key] = averager, averager.add(spectrum)
+                    # Unit and load only matter for the display.
+                    spectrum = replace(self._averaged[key], units=spectrum.units, ohms=spectrum.ohms)
                 spectra[key] = spectrum
                 qualities[key] = trace_quality(trace)
-            self._averaged_seq = result.frame.seq
+            if averaging:
+                self._averaged_seq = result.frame.seq
             self._spectra = spectra, qualities
             self._spectrum_seconds = time.perf_counter() - started
         result.spectra, result.quality = spectra, qualities
@@ -776,8 +958,13 @@ class Instrument:
                     return
                 result, self._spectrum_request = self._spectrum_request, None
             self._run_step(result.errors, "spectrum", self._compute_spectra, result)
-            if self.last is result:  # nothing newer has come, so nobody else would show this spectrum
-                self._emit("result", result)
+            last = self.last
+            if last is None or last.frame.traces is not result.frame.traces:
+                continue  # something newer has come and will show this spectrum
+            last.spectra, last.quality = result.spectra, result.quality
+            if "spectrum" in result.errors:
+                last.errors["spectrum"] = result.errors["spectrum"]
+            self._emit("result", last)
 
     @staticmethod
     def _decode(result: AnalysisResult, index: int, decoder: T.DecoderSettings) -> None:
@@ -788,14 +975,17 @@ class Instrument:
 
     def _test_mask(self, result: AnalysisResult) -> None:
         """For the display only; counting happens in :meth:`_count_mask`."""
+        if not result.stored and not _is_tested(result.frame, result.settings):
+            result.notes["mask"] = "This record has no trigger, so it is not tested."
+            return
         result.mask = self.mask.test(result.frame.traces[result.settings.mask.source])
 
     # -- worker ----------------------------------------------------------------------------
 
-    def _on_frame(self, frame: T.Frame) -> int:
-        """Have ``frame`` analysed and published; returns its number."""
+    def _post(self, source: _Source) -> int:
+        """Have a record analysed and published; returns its number."""
         with self._wake:
-            self._mailbox = frame
+            self._mailbox = source
             self._posted += 1
             self._wake.notify()
             return self._posted
@@ -804,7 +994,7 @@ class Instrument:
         """A frame from the engine.  It reports frames and states in order, on one thread."""
         if self._shown is not None:
             return  # the last record of the acquisition that show_frame() has ended
-        self._newest = frame.seq, self._on_frame(frame)
+        self._newest = frame.seq, self._post(_Source(frame, frame.settings, own=True))
 
     def _on_state(self, state: T.RunState) -> None:
         with self._lock:
@@ -826,41 +1016,69 @@ class Instrument:
         self._emit("state", state)
 
     def _on_error(self, error: Exception) -> None:
-        lost = isinstance(error, DeviceDisconnected)
-        if lost and self._reconnecting is not None:
-            log.debug("reported already: %s", error)
-            return
+        give_up = None
+        if isinstance(error, DeviceDisconnected):
+            give_up = self._claim_loss()
+            if give_up is None:
+                log.debug("reported already: %s", error)
+                return
         log.warning("%s", error)
         self._emit("error", error)
-        if lost:
-            self._device_lost()
+        if give_up is not None:
+            self._device_lost(give_up)
 
     def _analysis_loop(self) -> None:
         while True:
             with self._wake:
-                self._wake.wait_for(lambda: self._mailbox is not None or self._recompute or self._closing)
+                while not self._closing and self._mailbox is None:
+                    delay = self._again_at - time.monotonic() if self._again else None
+                    if delay is not None and delay <= 0:
+                        break
+                    self._wake.wait(delay)
                 if self._closing:
                     return
-                frame, self._mailbox = self._mailbox, None
-                recompute, self._recompute = self._recompute, False
+                new, self._mailbox = self._mailbox, None
+                again, self._again = self._again, _Again.NOTHING
                 number = self._posted
             try:
-                if recompute and self._shown is None:
-                    frame = self.engine.reprocess() or frame or (self.last.frame if self.last else None)
-                if frame is None:
-                    self._nothing_to_do(number)
-                    continue
-                result = self.analyze(frame)
+                result = self._next_result(new, again)
             except Exception as error:
                 log.exception("analysis failed")
                 self._nothing_to_do(number)
                 self._emit("error", error)
                 continue
+            if result is None:
+                self._nothing_to_do(number)
+                continue
+            result.repeated = new is None
             with self._result_ready:
                 self.last, self._analysed = result, number
-                self._result_count += 1
+                self._result_count += new is not None
                 self._result_ready.notify_all()
             self._emit("result", result)
+
+    def _next_result(self, new: _Source | None, again: _Again) -> AnalysisResult | None:
+        """Analyse a new record, or the one on display ``again``.  None if there is nothing to analyse."""
+        source = new or self._shown or self._source
+        if new is not None:
+            self._taken = new.frame.settings
+            if again is _Again.PROCESS and self.running and new.made != self._settings:
+                self._ask(again)  # it was on its way when the settings changed; there may not be another one
+        # A new record of a running scope is what was asked for.  Otherwise the samples are used as long
+        # as there are any, and a record that somebody has put on display while there are not.
+        waiting = new is None and source is not None and source.own
+        if again is _Again.PROCESS and self._shown is None and (waiting or not self.running):
+            frame = self.engine.reprocess()
+            if frame is not None:
+                record = self.engine.record
+                self._taken = record.settings if record is not None else None
+                source = _Source(frame, frame.settings, own=True)
+        if source is None:
+            return None
+        if new is None and again is _Again.MEASURE and self.last is not None and source is self._source:
+            return self._measured_again(self.last)
+        self._source = source
+        return self._analyze(source)
 
     def _nothing_to_do(self, number: int) -> None:
         with self._result_ready:
@@ -908,6 +1126,31 @@ class Instrument:
         self.engine.close()
 
 
+def _is_tested(frame: T.Frame, settings: T.ScopeSettings) -> bool:
+    """Is ``frame`` one that a mask test counts?
+
+    Records that the automatic mode takes while no event comes start anywhere in the waveform and would
+    fail.  Who runs without a trigger on purpose wants every record tested.
+    """
+    return frame.triggered or settings.trigger.mode is T.TriggerMode.FREE
+
+
+def _averaged_alike(settings: T.ScopeSettings) -> tuple[Any, ...]:
+    """What spectra must have in common to be averaged; units and scales of the display do not matter."""
+    s, a, t = settings.spectrum, settings.acquisition, settings.timebase
+    channels = [
+        replace(settings.channel(key), enabled=True, label="", color="", position_div=0.0)
+        for key in T.CHANNELS
+    ]
+    return (
+        channels,
+        [(m.enabled, m.expression, m.unit) for m in settings.math],
+        (t.seconds_per_div, t.sample_rate, t.record_length, t.roll),
+        (a.mode, a.average_count, a.hires_bits, a.envelope_count),
+        (s.average, s.average_count, s.window, s.fft_size, tuple(s.sources), s.remove_dc),
+    )
+
+
 # --------------------------------------------------------------------------------------
 # Dotted paths
 # --------------------------------------------------------------------------------------
@@ -927,34 +1170,41 @@ def _descend(target: Any, part: str) -> Any:
     return getattr(target, part)
 
 
-def _assign(settings: T.ScopeSettings, path: str, value: Any) -> bool:
-    """Set ``path`` and return whether the value changed.  Converts strings to enums and ints to floats."""
+def _value(settings: T.ScopeSettings, path: str) -> Any:
+    """What stands at ``path``, None for an entry that a dictionary does not have."""
+    target: Any = settings
+    for part in path.split("."):
+        target = target.get(part) if isinstance(target, dict) else _descend(target, part)
+    return target
+
+
+def _assign(settings: T.ScopeSettings, path: str, value: Any) -> None:
+    """Set ``path``.  Converts strings to enums and ints to floats; raises ValueError for a wrong type."""
     *parents, name = path.split(".")
     target: Any = settings
     for part in parents:
         target = _descend(target, part)
     if isinstance(target, dict):
-        changed = target.get(name) != value
         target[name] = value
-        return changed
+        return
     old = _descend(target, name)
     if isinstance(old, enum.Enum):
         value = type(old)(value)
     elif isinstance(old, bool):
         if not isinstance(value, bool):
             raise ValueError(f"{path} must be true or false")
-    elif isinstance(old, float):
-        value = float(value)
-        if value != value:
+    elif isinstance(old, (int, float)):
+        if isinstance(value, float) and not math.isfinite(value):
             raise ValueError(f"{path} must be a number")
-    elif isinstance(old, int):
-        value = int(value)
+        value = type(old)(value)
     elif isinstance(old, str):
         value = str(value)
     elif isinstance(old, Iterable) and not isinstance(value, type(old)):
         raise ValueError(f"{path} must be a {type(old).__name__}")
+    choices = T.CHOICES.get(type(target), {}).get(name)
+    if choices and not set(value if isinstance(value, list) else [value]) <= set(choices):
+        raise ValueError(f"{path} must be one of {', '.join(str(c) or 'nothing' for c in choices)}")
     if isinstance(target, list):
         target[int(name)] = value
     else:
         setattr(target, name, value)
-    return old != value

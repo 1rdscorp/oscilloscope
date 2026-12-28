@@ -7,6 +7,7 @@ import itertools
 import json
 import math
 import threading
+import time
 from collections.abc import Callable, Mapping
 from contextlib import suppress
 from dataclasses import dataclass, replace
@@ -37,8 +38,17 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from scopestudio.core.types import CHANNELS, H_DIVS, SECONDS_PER_DIV, Frame, MeasurementRequest, RunState
+from scopestudio.core.types import (
+    CHANNELS,
+    H_DIVS,
+    SECONDS_PER_DIV,
+    Frame,
+    MeasurementRequest,
+    RunState,
+    TriggerMode,
+)
 from scopestudio.core.units import format_si
+from scopestudio.device.base import DeviceError
 from scopestudio.dsp.measurements import REGISTRY, format_value, unit_for
 from scopestudio.instrument import AnalysisResult, Instrument
 from scopestudio.io import paths
@@ -47,6 +57,7 @@ from scopestudio.io.logger import AGGREGATES, AlarmEvent, Column, Limit, Measure
 from scopestudio.io.paths import FileError
 from scopestudio.io.recorder import SUFFIX, RecorderStatus, RecordingReader, StreamRecorder
 from scopestudio.ui import theme
+from scopestudio.ui.borrow import keeper_of, looking_at_file
 from scopestudio.ui.docks.base import Panel
 from scopestudio.ui.docks.common import (
     AdaptiveSplitter,
@@ -98,6 +109,36 @@ def clock_text(seconds: float, resolution: float = 1.0) -> str:
     text = f"{int(minutes):02d}:{rest:0{width}.{decimals}f}"
     text = f"{int(hours)}:{text}" if hours else text.removeprefix("0")
     return f"\N{MINUS SIGN}{text}" if seconds < 0 and total else text
+
+
+def prepare_to_run(state: AppState, what: str) -> None:
+    """Set the scope up for ``what`` ("recording"), which needs it to go on until the user stops it."""
+    keeper_of(state).back_to_live()  # the settings of a file on display do not belong to the live signal
+    s, changes, reasons = state.settings, {}, []
+    if s.trigger.mode is TriggerMode.SINGLE:
+        changes["trigger.mode"] = TriggerMode.NORMAL
+        reasons.append("the trigger mode is Normal instead of Single")
+    if s.acquisition.segments > 1:
+        changes["acquisition.segments"] = 1
+        reasons.append("segments are off")
+    if changes:
+        state.set_many(changes)
+        state.message.emit(
+            f"For the {what} the scope has to keep running: {' and '.join(reasons)} now.", 10_000
+        )
+
+
+def standstill(instrument: Instrument) -> str:
+    """Why no data arrive and what to do about it, for the end of a sentence."""
+    if instrument.reconnecting:
+        return "the scope is unplugged. Plug it in again to go on."
+    if instrument.device is None:
+        return "no scope is connected. Connect one and press Run to go on."
+    if instrument.running:
+        return "the scope delivers no data."
+    if instrument.settings.trigger.mode is TriggerMode.SINGLE:
+        return "the scope has stopped after one event. Choose the trigger mode Normal or Auto and press Run."
+    return "the scope is stopped. Press Run to go on."
 
 
 def _time_ticks(values: list[float], spacing: float) -> list[str]:
@@ -360,6 +401,8 @@ _STREAM_FACTS = (
 class StreamPage(SidebarPanel):
     """Records the raw samples and opens recordings."""
 
+    PATIENCE = 1.0  # s without new samples until the recording is called paused
+
     recording_changed = Signal(bool)
     _finished = Signal(object)  # RecorderStatus, from the writer thread
     _exported = Signal(float)  # progress, from the export thread
@@ -368,6 +411,8 @@ class StreamPage(SidebarPanel):
         super().__init__(state, parent)
         self._recorder: StreamRecorder | None = None
         self._remove_tap: Callable[[], None] | None = None
+        self._progress = 0, 0.0  # samples in the file, and when there were fewer the last time
+        self._paused = ""  # why nothing is recorded at the moment
         self._cancel_export = threading.Event()
         self._build_sidebar()
         self._build_main()
@@ -413,7 +458,7 @@ class StreamPage(SidebarPanel):
         section.add_wide(self.rate_note)
 
     def _build_main(self) -> None:
-        self.lamp = Lamp("Red: recording")
+        self.lamp = Lamp("Red: recording, yellow: paused")
         self.facts = FactLine(_STREAM_FACTS)
         line = QHBoxLayout()
         line.setSpacing(8)
@@ -422,6 +467,9 @@ class StreamPage(SidebarPanel):
         self.live = QWidget()
         self.live.setLayout(line)
         line.setContentsMargins(0, 0, 0, 0)
+        self.pause_note = LineLabel()
+        set_role(self.pause_note, "warn")
+        self.pause_note.hide()
 
         self.open_button = action_button(
             "Open\N{HORIZONTAL ELLIPSIS}", "Open a recording of any size", self.open_recording
@@ -462,6 +510,7 @@ class StreamPage(SidebarPanel):
         self.pages.addWidget(self.empty)
         self.pages.addWidget(self.viewer)
         self.main_layout.addWidget(self.live)
+        self.main_layout.addWidget(self.pause_note)
         self.main_layout.addLayout(tools)
         self.main_layout.addWidget(self.pages, 1)
 
@@ -484,6 +533,7 @@ class StreamPage(SidebarPanel):
         if device is None:
             self.state.error.emit(FileError("There is no signal to record.", "Connect a scope first."))
             return
+        prepare_to_run(self.state, "recording")
         name = f"Recording {timestamp()}{SUFFIX}"
         try:
             self._recorder = StreamRecorder(
@@ -500,12 +550,15 @@ class StreamPage(SidebarPanel):
             self.state.error.emit(error)
             return
         self._remove_tap = instrument.engine.add_stream_tap(self._recorder.tap)
-        if not instrument.running:
-            instrument.run()
+        self._progress, self._paused = (0, time.monotonic()), ""
         self._timer.start()
         self._show_status()
         self._show_controls()
         self.recording_changed.emit(True)
+        try:
+            instrument.run()  # also if it runs: it may be waiting for a single event
+        except DeviceError as error:
+            self.state.error.emit(error)
 
     def stop_recording(self) -> None:
         """End the recording; the file is opened as soon as it is complete."""
@@ -527,7 +580,7 @@ class StreamPage(SidebarPanel):
         self._detach()
         self._timer.stop()
         self._show_status()
-        self._recorder = None
+        self._recorder, self._paused = None, ""
         self.record_button.setEnabled(True)
         self._show_controls()
         self.recording_changed.emit(False)
@@ -559,7 +612,21 @@ class StreamPage(SidebarPanel):
         self.facts.mark(
             "queue", "error" if status.dropped_blocks else "warn" if status.queue_fill > 0.5 else ""
         )
-        self.lamp.set_color(theme.current().error)
+        self._watch_progress(status)
+        t = theme.current()
+        self.lamp.set_color(t.warn if self._paused else t.error)
+
+    def _watch_progress(self, status: RecorderStatus) -> None:
+        """The scope can be stopped at any time, by the user, a mask test or a pulled cable.  Say so."""
+        now, before = time.monotonic(), self._paused
+        if status.samples != self._progress[0] or self._remove_tap is None:
+            self._progress, self._paused = (status.samples, now), ""
+        elif now - self._progress[1] > self.PATIENCE:
+            self._paused = standstill(self.state.instrument)
+        if self._paused != before:
+            self._show_controls()
+            if self._paused and not before:
+                self.state.message.emit(f"Recording paused: {self._paused}", 15_000)
 
     def _show_controls(self) -> None:
         busy = self._recorder is not None
@@ -571,8 +638,11 @@ class StreamPage(SidebarPanel):
         for widget in (self.max_time, self.max_size, self.note, self.folder):
             widget.setEnabled(not busy)
         self.live.setVisible(busy)
+        self.pause_note.setText(f"Paused: {self._paused}")
+        self.pause_note.setVisible(bool(self._paused))
         if busy:
-            self.empty.set_texts("Recording", "The recording opens here as soon as you stop it.")
+            title = "Recording paused" if self._paused else "Recording"
+            self.empty.set_texts(title, "The recording opens here as soon as you stop it.")
         else:
             self.empty.set_texts(
                 "No recording open",
@@ -635,11 +705,13 @@ class StreamPage(SidebarPanel):
             return
         start, stop = self.viewer.visible_range
         changes = display_changes(reader, start, stop)
-        instrument = self.state.instrument
+        instrument, looking = self.state.instrument, looking_at_file(self.state)
         self.scope_button.setEnabled(False)
 
         def work() -> None:
-            show_in_scope(instrument, centred_frame(reader, start, stop), changes)
+            frame = centred_frame(reader, start, stop)
+            with looking:
+                show_in_scope(instrument, frame, changes)
 
         def done(_: None) -> None:
             self.scope_button.setEnabled(True)
@@ -809,9 +881,12 @@ class AlarmRule:
 class LogPage(SidebarPanel):
     """Writes measured values to a table at a fixed interval and watches limits."""
 
+    PATIENCE = 3.0  # s without new values, besides the length of two records, until the user is told
+
     def __init__(self, state: AppState, parent: QWidget | None = None) -> None:
         super().__init__(state, parent)
         self._log: MeasurementLogger | None = None
+        self._fed = 0.0  # when the last values came
         self._last_series: dict[str, tuple[np.ndarray, np.ndarray]] = {}
         self._units: dict[str, str] = {}
         self._rules: dict[str, AlarmRule] = self._load_rules()
@@ -890,14 +965,13 @@ class LogPage(SidebarPanel):
         section.add("Beep", self.beep)
 
     def _build_main(self) -> None:
-        self.lamp = Lamp("Green: logging, red: alarm, grey: off")
+        self.lamp = Lamp("Green: logging, yellow: no new values, red: alarm, grey: off")
         self.facts = FactLine(_LOG_FACTS)
         line = QHBoxLayout()
         line.setSpacing(8)
         line.addWidget(self.lamp)
         line.addWidget(self.facts, 1)
         self.problem = LineLabel()
-        set_role(self.problem, "error")
         self.problem.hide()
 
         self.list = QTreeWidget()
@@ -1079,6 +1153,7 @@ class LogPage(SidebarPanel):
         chosen = self._chosen()
         if not chosen:
             return
+        prepare_to_run(self.state, "log")
         self._titles = {request_key(r): request_title(r) for r in chosen}
         columns = [Column(self._titles[k], self._units.get(k, "")) for k in self._titles]
         limits = [self._rules[k].limit(title) for k, title in self._titles.items() if k in self._rules]
@@ -1098,10 +1173,9 @@ class LogPage(SidebarPanel):
             return
         log.start()
         self._log = log
-        self._last_series = {}
-        if not self.state.instrument.running:
-            with suppress(Exception):  # without a device the log starts empty and waits
-                self.state.instrument.run()
+        self._last_series, self._fed = {}, time.monotonic()
+        with suppress(DeviceError):  # without a device the log starts empty and waits
+            self.state.instrument.run()  # also if it runs: it may be waiting for a single event
         self._timer.start()
         self._show_status()
         self._show_controls()
@@ -1115,6 +1189,7 @@ class LogPage(SidebarPanel):
         log.close()
         self._show_status()
         self._log = None
+        self.problem.hide()
         self._show_rules()
         self.facts.show_values({"alarms": f"{sum(n for _, n in log.alarm_counts):,}"})
         self.facts.mark("alarms", "")
@@ -1135,6 +1210,7 @@ class LogPage(SidebarPanel):
             changed |= self._units.get(key) != unit
             self._units[key] = unit
             values[key] = value.value
+        self._fed = time.monotonic()
         if self._log is not None:
             self._log.update({self._titles[k]: v for k, v in values.items() if k in self._titles})
         if changed and self._log is None:
@@ -1177,9 +1253,15 @@ class LogPage(SidebarPanel):
         )
         self.facts.mark("alarms", "error" if active else "")
         t = theme.current()
-        self.lamp.set_color(t.error if active or log.error else t.ok)
-        self.problem.setVisible(bool(log.error))
-        self.problem.setText(f"{log.error} The rows are kept in memory until the file can be written again.")
+        missing = self._why_no_values()
+        self.lamp.set_color(t.error if active or log.error else t.warn if missing else t.ok)
+        if log.error:
+            text = f"{log.error} The rows are kept in memory until the file can be written again."
+        else:
+            text = f"The new rows are empty: {missing}" if missing else ""
+        set_role(self.problem, "error" if log.error else "warn")
+        self.problem.setText(text)
+        self.problem.setVisible(bool(text))
         self.list.blockSignals(True)
         for item in self._items():
             alarmed = self._titles.get(self._key(item)) in active
@@ -1189,6 +1271,15 @@ class LogPage(SidebarPanel):
         self.list.blockSignals(False)
         self._keep_series(log)
         self._show_trend()
+
+    def _why_no_values(self) -> str:
+        """Reason if no values have come for a while, else ""."""
+        instrument = self.state.instrument
+        if time.monotonic() - self._fed <= self.PATIENCE + 2 * instrument.engine.plan.duration:
+            return ""
+        if instrument.state is RunState.ARMED:
+            return "the scope waits for a trigger."
+        return standstill(instrument)
 
     def _keep_series(self, log: MeasurementLogger) -> None:
         series = log.series(_TREND_ROWS)

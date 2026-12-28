@@ -27,6 +27,7 @@ from scopestudio.ui.dialogs.export import (
     decoded_groups,
     device_text,
     make_form,
+    shown_result,
 )
 from scopestudio.ui.dialogs.help import Dialog, Notice, scrolled
 from scopestudio.ui.files import open_path, remember_folder, timestamp
@@ -49,7 +50,7 @@ class ReportDialog(Dialog):
     def __init__(self, state: AppState, parent: QWidget | None = None) -> None:
         super().__init__(state, "PDF report", (640, 620), parent)
         self.setModal(True)
-        self.result = state.latest
+        self.result = shown_result(state)
         self._running = False
         self._last_path: Path | None = None
         self._make_inputs()
@@ -86,7 +87,7 @@ class ReportDialog(Dialog):
         self.settings = self._check_box("Settings of the scope", "Scales, time base and trigger")
         self.measurements = self._check_box("Measurements", "Table with statistics")
         self.spectrum = self._check_box("Spectrum", "Diagram, peaks and distortion figures")
-        self.decoded = self._check_box("Decoded data", "Table with up to 500 rows")
+        self.decoded = self._check_box("Decoded data", "Table of the chosen time range, up to 500 rows")
         self.paper = ComboBox([("A4", "A4"), ("Letter", "Letter")])
         self.paper.setToolTip("Paper size")
         self.open_after = QCheckBox("Open the report when it is finished")

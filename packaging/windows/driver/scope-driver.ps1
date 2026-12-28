@@ -13,6 +13,10 @@
   -Action Uninstall  needs elevation
   -Action Status     prints JSON
 
+  The log is driver-setup.log beside this script. If that cannot be written, for example on a write-protected
+  portable stick, it is %windir%\Logs\ScopeStudio6022-driver-setup.log. That file exists only if the last run
+  needed it.
+
   Exit codes: 0 ok, 3010 ok but restart needed, 2 not elevated, 3 32-bit host,
               4 Windows refused the package signature, 1 any other failure
 
@@ -44,11 +48,21 @@ $Subject   = 'CN=Scope Studio 6022 WinUSB driver (self-signed on this PC only)'
 $StateKey  = 'HKLM:\SOFTWARE\ScopeStudio6022\Driver'
 $DevicePat = '^USB\\VID_04B[45]&PID_(6022|602A|2020)\\'
 $PnpUtil   = Join-Path $env:SystemRoot 'System32\pnputil.exe'
+# Only administrators can write there too. Everybody can read it.
+$SpareLog  = Join-Path $env:SystemRoot 'Logs\ScopeStudio6022-driver-setup.log'
 
+# Never throws: the work and the cleaning up after an error must not depend on the log.
 function Log([string]$m) {
+    if ($Action -eq 'Status') { return }
     $line = '{0:yyyy-MM-dd HH:mm:ss} {1}' -f (Get-Date), $m
-    if ($Action -ne 'Status') { Write-Host $line }
-    if ($LogPath -and $Action -ne 'Status') { Add-Content -LiteralPath $LogPath -Value $line -Encoding UTF8 }
+    try { Write-Host $line } catch { }
+    try { Add-Content -LiteralPath $script:LogPath -Value $line -Encoding UTF8 -ErrorAction Stop }
+    catch {
+        if ($script:LogPath -eq $SpareLog) { return }
+        $lines = "The log continues here, because $($script:LogPath) cannot be written: $($_.Exception.Message)", $line
+        $script:LogPath = $SpareLog
+        try { Add-Content -LiteralPath $SpareLog -Value $lines -Encoding UTF8 -ErrorAction Stop } catch { }
+    }
 }
 
 function Invoke-PnpUtil([string[]]$Arguments) {
@@ -238,7 +252,11 @@ if ($Action -eq 'Status') {
 }
 if (-not ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)) { exit 2 }
 if ([Environment]::Is64BitOperatingSystem -and -not [Environment]::Is64BitProcess) { exit 3 }
+# The installer and any number of running programs can ask for this at the same time.
+$turn = New-Object System.Threading.Mutex($false, 'Global\ScopeStudio6022-driver')
+try { [void]$turn.WaitOne(120000) } catch [System.Threading.AbandonedMutexException] { }
 try {
+    Remove-Item -LiteralPath $SpareLog -Force -ErrorAction SilentlyContinue
     Log "$Action on $([Environment]::OSVersion.VersionString)"
     $rc = if ($Action -eq 'Install') { Install-Driver } else { Uninstall-Driver }
     $rc = @($rc)[-1]

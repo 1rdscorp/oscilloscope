@@ -488,12 +488,13 @@ class PowerPanel(SidebarPanel):
 
     def _evaluate(self) -> None:
         result = self.state.latest
-        if result is None or not self.isVisible():
+        if result is None or not self.seen:
             return
         s = self.state.settings
         for source in (s.power.voltage, s.power.current):
             trace = result.frame.traces.get(source)
             if problem := trace_problem(self.state, source, trace):
+                self._job.cancel()
                 self._show_problem(problem)
                 self._missing = source
                 self.switch_on.setText(f"Switch {source} on")
@@ -509,12 +510,18 @@ class PowerPanel(SidebarPanel):
         self.state.set(f"{self._missing.lower()}.enabled", True)
 
     def _show_problem(self, text: str) -> None:
+        self._report = None
         self.notes.setText(text)
         set_role(self.notes, "error")
+        self.notes.show()
         self.verdict.show_state("none")
+        self.verdict_text.clear()
         for facts in (self.power_facts, self.switching_facts, *self.ripple_facts):
             facts.clear()
         self.power_plot.empty()
+        self.power_plot.set_caption("Power over time")
+        self._mean_line.hide()
+        self._show_balance(None)
         self.harmonics_plot.show_rows(())
         self.harmonics.show(())
 
@@ -561,6 +568,7 @@ class PowerPanel(SidebarPanel):
         )
         self._power_curve.setData(*curve)
         self._mean_line.setPos(p.active if math.isfinite(p.active) else 0.0)
+        self._mean_line.show()
         self.power_plot.set_caption(f"p(t), mean {format_si(p.active, 'W', 3)}")
         self.harmonics_plot.show_rows(p.harmonics)
         self.harmonics.show(
@@ -595,9 +603,12 @@ class PowerPanel(SidebarPanel):
             self._input_power = power.active
             self._show_balance(power)
 
-    def _show_balance(self, p: PowerResult) -> None:
+    def _show_balance(self, p: PowerResult | None) -> None:
         if not math.isfinite(self._input_power):
             self.balance.setText("No input power stored.")
+            return
+        if p is None:
+            self.balance.setText(f"Input {format_si(abs(self._input_power), 'W')}")
             return
         percent, loss = efficiency(self._input_power, p)
         self.balance.setText(

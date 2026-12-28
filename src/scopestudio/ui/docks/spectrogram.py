@@ -368,6 +368,7 @@ class SpectrogramPanel(Panel):
         latest, key = self.state.latest, self.source.currentData()
         trace = latest.frame.traces.get(key) if latest is not None else None
         if problem := trace_problem(self.state, key, trace, 64):
+            self._job.cancel()
             self.hint.show_text(problem)
             self.image.clear()
             self._picture = None

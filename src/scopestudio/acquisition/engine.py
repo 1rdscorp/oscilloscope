@@ -59,6 +59,7 @@ from ..device.base import (
     DeviceNotFound,
     ScopeDevice,
 )
+from ..device.transport import UNPLUGGED_HINT
 from ..dsp.math_channels import evaluate
 from ..trigger.conditioning import ConditionedSignal
 from ..trigger.engine import TriggerInput, find_triggers, hysteresis_width
@@ -103,6 +104,8 @@ _ROLL_STEPS = 2000
 _REFINE_LIMIT = 5000
 #: More trigger events than this in one search are pointless for a display.
 _DENSE_HITS = 2000
+#: Seconds between two looks whether a scope that is not sampling is still there.
+_PRESENCE_INTERVAL = 1.0
 #: Couplings that filter the signal in front of the comparator.
 _FILTERED = (TriggerCoupling.AC, TriggerCoupling.LF_REJECT, TriggerCoupling.HF_REJECT)
 #: These analyse whole waveforms instead of comparing with the trigger level.
@@ -155,7 +158,10 @@ class RawRecord:
     wall_time: float
     overrun: bool = False
     dc: dict[str, float] = field(default_factory=dict)  # mean volts, for AC coupling in software
-    seq: int = 0  # of the frame that was made from it
+    seq: int = 0  # of the frame that was made from it, like the next two
+    segment: int = 0
+    segments: int = 1
+    settings: ScopeSettings | None = None  # with which it was taken
     #: Losses inside the data of a roll recording, ascending: index of the first sample after the
     #: loss, and how many samples are missing.  ``zero`` counts from the last sample backwards.
     gaps: tuple[tuple[int, int], ...] = ()
@@ -285,7 +291,7 @@ def _column(plan: AcquisitionPlan, channel: str) -> int:
 
 
 def _ac_triggered(settings: ScopeSettings, plan: AcquisitionPlan) -> tuple[str, ...]:
-    """Channels whose DC component the trigger has to ignore although the trace shows it.
+    """Channels whose mean is level 0 for the trigger, wherever the trace shows it.
 
     AC trigger coupling is applied by the engine with its slowly tracked mean.  A filter over
     the few milliseconds of one search would see part of the signal itself as DC.
@@ -293,7 +299,7 @@ def _ac_triggered(settings: ScopeSettings, plan: AcquisitionPlan) -> tuple[str, 
     sources = planner.trigger_sources(settings)
     if settings.trigger.coupling is not TriggerCoupling.AC or not set(sources) <= set(plan.channels):
         return ()
-    return tuple(c for c in sources if settings.channel(c).coupling is Coupling.DC)
+    return tuple(c for c in sources if settings.channel(c).coupling is not Coupling.GND)
 
 
 def _software_ac(settings: ScopeSettings, plan: AcquisitionPlan, channel: str) -> bool:
@@ -333,7 +339,7 @@ class TriggerSearch:
     ) -> None:
         self.plan, self.settings = plan, settings
         self.trigger = settings.trigger
-        self._without_dc = _ac_triggered(settings, plan)
+        self._around_mean = _ac_triggered(settings, plan)
         sources = planner.trigger_sources(settings)
         if self.trigger.coupling is TriggerCoupling.AC and set(sources) <= set(plan.channels):
             self.trigger = replace(self.trigger, coupling=TriggerCoupling.DC)
@@ -586,10 +592,14 @@ class TriggerSearch:
             dc=self.dc.get(name),
             filtered=False,
         )
-        if name in self._without_dc:
-            hidden = self.dc.get(name)
-            hidden = float(volts.mean()) if hidden is None else hidden
-            y -= np.float32(hidden * settings.scale)
+        if name in self._around_mean:
+            # Where the trace has the mean of the signal, including all corrections that it shows.
+            middle = settings.unit_offset
+            if not _software_ac(self.settings, self.plan, name):
+                mean = self.dc.get(name)
+                mean = float(volts.mean()) if mean is None else mean
+                middle += (mean + settings.user_offset_v) * settings.scale
+            y -= np.float32(middle)
         return y, volts, np.float32(0.0 if settings.coupling is Coupling.GND else settings.scale)
 
     def _alternating(self, reader: SampleReader, name: str, start: int, stop: int) -> np.ndarray:
@@ -992,6 +1002,7 @@ class _Acquisition:
         self.candidate: float | None = None  # complete record waiting for its turn on the screen
         self.force = False
         self.shown: RawRecord | None = None  # what the last frame was made of
+        self.held: tuple[Frame, RawRecord] | None = None  # that frame, if the consumer did not get it
         self.hold_until = -math.inf  # stream time
         self.last_event: float | None = None  # stream time at which the last triggered record ended
         self.due = 0.0  # when the next frame may go to the consumer (perf_counter)
@@ -1286,6 +1297,7 @@ class _Acquisition:
             self.store.wall_time_of(zero),
             self.store.lost_before(run_start, first, last - first),
             {c: t.value for c, t in self.dc.items() if t.value is not None},
+            settings=self.settings,
         )
 
     def _refined(self, trigger: float) -> float:
@@ -1310,11 +1322,13 @@ class _Acquisition:
         """Deliver a frame and, if the consumer gets it, schedule the next one."""
         engine = self.engine
         self.shown = record
+        record.segment, record.segments = self.segment, self.segments
+        self.segment += self.segments > 1
+        frame = engine.new_frame(record, traces, self.settings, averages=averages)
+        self.held = None if to_consumer else (frame, record)
         if to_consumer:
             self._unshown = None
-        frame = engine.new_frame(record, traces, self.settings, averages=averages)
-        frame.segment, frame.segments = self.segment, self.segments
-        self.segment += self.segments > 1
+            engine.displays(None if self.accumulator else (record, *self._bounds(record.zero)))
         engine.deliver(
             frame, record, to_consumer=to_consumer, keep=to_consumer or self.segments > 1 or self.single
         )
@@ -1323,6 +1337,22 @@ class _Acquisition:
             self.due = time.perf_counter() + max(1.0 / engine.max_fps, 2.0 * self.cost)
         engine.set_state(RunState.TRIGGERED if record.triggered else RunState.AUTO)
         engine.check_overload(self, traces)
+
+    def end_with(self, record: RawRecord, frame: Frame | None) -> None:
+        """Make ``record`` the last one of the acquisition; ``frame`` if the consumer did not get it."""
+        self.shown, self._unshown = record, None
+        self.held = None if frame is None else (frame, record)
+
+    def hand_over(self) -> None:
+        """Give the consumer the newest frame if it came too fast for the display: the last one counts."""
+        engine, held, record = self.engine, self.held, self._unshown
+        self.held = self._unshown = None
+        if self.accumulator and record is not None and (held is None or held[1] is not record):
+            traces, count = self.accumulator.output(self.settings), self.accumulator.count
+            frame = engine.new_frame(record, traces, self.settings, averages=count)
+            engine.deliver(frame, record, to_consumer=True, keep=True)
+        elif held is not None:
+            engine.deliver(*held, to_consumer=True, keep=False, taps=False)
 
     # -- frames without a trigger ------------------------------------------------------
 
@@ -1341,6 +1371,9 @@ class _Acquisition:
                 self.engine.set_state(RunState.ARMED)
             return
         if now < self.due and not self.force and self.segments == 1:
+            return
+        if waiting and self.accumulator and self.accumulator.count:
+            self.engine.finish()  # what has been collected so far is the result
             return
         span = self.before + self.after
         began = time.perf_counter()
@@ -1427,10 +1460,12 @@ class _Acquisition:
             newest[0] - age,
             newest[1] - age,
             bool(gaps) or self.store.lost_before(run_start, first, end - first),
+            settings=self.settings,
             gaps=gaps,
         )
         traces = build_traces(record, first, end, self.settings, plan, engine.calibration, roll=True)
         self.roll_end, self.shown = end, record
+        engine.displays((record, first, end))
         frame = engine.new_frame(record, traces, self.settings, averages=1, roll=True)
         engine.deliver(frame, record, to_consumer=True, keep=False)
         self.due = now + max(1.0 / engine.roll_fps, 2.0 * (time.perf_counter() - now))
@@ -1487,6 +1522,7 @@ class _Output:
 
     call: Callable[[], None]
     record: RawRecord | None = None  # set for frames: what the frame was made of
+    held: Frame | None = None  # the frame, if the consumer does not get it
 
 
 @dataclass
@@ -1539,7 +1575,8 @@ def _plain(mode: AcqMode) -> AcqMode:
 def _vertical(settings: ScopeSettings, name: str) -> tuple[Any, ...]:
     """What decides about the input range of a channel."""
     c = settings.channel(name)
-    return c.volts_per_div, c.position_div, c.coupling, c.probe, c.unit_per_volt, c.unit_offset, c.hw_range
+    shown = c.volts_per_div, c.position_div, c.unit_offset, c.user_offset_v, c.scale
+    return *shown, c.coupling, c.hw_range
 
 
 def _as_applied(plan: AcquisitionPlan, applied: DeviceConfig | AcquisitionPlan) -> AcquisitionPlan:
@@ -1559,6 +1596,21 @@ def _same_storage(plan: AcquisitionPlan, other: AcquisitionPlan) -> bool:
         plan.device_config == other.device_config
         and plan.stream_decimation == other.stream_decimation
         and plan.capacity <= other.capacity
+    )
+
+
+def _moved(record: RawRecord, trigger: float, triggered: bool, plan: AcquisitionPlan) -> RawRecord:
+    """``record`` with its trigger event at sample ``trigger`` and t = 0 the delay of ``plan`` later."""
+    rate = plan.storage_rate
+    zero = trigger + plan.delay_s * rate
+    moved = (zero - record.zero) / rate
+    return replace(
+        record,
+        trigger=trigger,
+        zero=zero,
+        triggered=triggered,
+        stream_time=record.stream_time + moved,
+        wall_time=record.wall_time + moved,
     )
 
 
@@ -1631,10 +1683,15 @@ class AcquisitionEngine:
         self._requested = None  # the DeviceConfig the running stream was asked for
         self._restarted = 0.0
         self._frozen: RawRecord | None = None
-        self._frozen_source: tuple[ScopeDevice | None, Calibration] = (None, Calibration())
+        #: The newest record the consumer has got from a running acquisition, and the samples
+        #: ``first <= i < last`` of it that its frame shows; None if several records were combined.
+        self._on_display: tuple[RawRecord, int, int] | None = None
+        #: The device that the newer one of these two is from, and its calibration.
+        self._record_source: tuple[ScopeDevice | None, Calibration] = (None, Calibration())
         self._relocated: tuple[Any, float, bool] | None = None
         self._outputs: deque[_Output] = deque()
-        self._delivering: RawRecord | None = None
+        self._delivering: _Output | None = None
+        self._next_look = 0.0  # when to look again whether the scope is still there
         self._stream_taps: tuple[StreamTap, ...] = ()
         self._frame_taps: tuple[Callable[[Frame], None], ...] = ()
         self._seq = 0
@@ -1800,20 +1857,39 @@ class AcquisitionEngine:
         return threading.current_thread() is self._thread
 
     def reprocess(self) -> Frame | None:
-        """The stopped record with the present settings, or None while running or without data.
+        """The record on display with the present settings, or None if its samples are gone.
 
-        Covers everything the buffer held around the trigger (:attr:`frozen_limit` samples).
-        If the trigger settings changed, t = 0 moves to the nearest event that satisfies them;
-        if there is none it stays where it was and ``Frame.triggered`` is False.  In average,
+        After a stop it covers everything the buffer held around the trigger (:attr:`frozen_limit`
+        samples).  If the trigger settings changed, t = 0 moves to the nearest event that satisfies
+        them; if there is none it stays where it was and ``Frame.triggered`` is False.  In average,
         envelope and equivalent-time mode the records in the buffer are accumulated again (up to
         1000 of them, for a quarter of a second at most).
+
+        While running it is the newest record the consumer has got, or the stopped one as long as there
+        is none, for a scope that waits for its trigger.  The trigger settings then apply to what comes
+        next, so t = 0 stays; a frame that was made of several records cannot be made again.
+
         The frame repeats the ``seq`` of the one it replaces.  Call it from any thread.
         """
         with self._lock:
             record, settings, target = self._frozen, self._settings, self._plan
-        if record is None or self.running:
-            return None
-        return self._frozen_frame(record, settings, target)
+        if record is not None:
+            return self._frozen_frame(record, settings, target)
+        shown = self._on_display
+        return None if shown is None else self._frozen_frame(shown[0], settings, target, shown[1:])
+
+    @property
+    def record(self) -> RawRecord | None:
+        """The raw samples behind what is on display, with the plan and the settings they were taken with."""
+        frozen, shown = self._frozen, self._on_display
+        return frozen or (shown[0] if shown else None)
+
+    def holds(self, frame: Frame) -> bool:
+        """Is ``frame`` of the history made of the stopped record, so that :meth:`reprocess` shows it again?"""
+        record = self._frozen
+        if record is None or (record.seq, record.wall_time) != (frame.seq, frame.wall_time):
+            return False
+        return any(frame is kept for kept in self.history)
 
     # -- used by the acquisition, on the engine thread ---------------------------------
 
@@ -1835,9 +1911,11 @@ class AcquisitionEngine:
         """Tell the user about ``error``."""
         self._queue(lambda: self._on_error(error))
 
-    def _queue(self, call: Callable[[], None], record: RawRecord | None = None) -> None:
+    def _queue(
+        self, call: Callable[[], None], record: RawRecord | None = None, held: Frame | None = None
+    ) -> None:
         with self._lock:
-            self._outputs.append(_Output(call, record))
+            self._outputs.append(_Output(call, record, held))
 
     def new_frame(
         self,
@@ -1861,16 +1939,20 @@ class AcquisitionEngine:
             wall_time=record.wall_time,
             stream_time=record.stream_time,
             roll=roll,
+            segment=record.segment,
+            segments=record.segments,
             averages=averages,
             overrun=record.overrun,
             settings=settings,
         )
 
-    def deliver(self, frame: Frame, record: RawRecord, *, to_consumer: bool, keep: bool) -> None:
+    def deliver(
+        self, frame: Frame, record: RawRecord, *, to_consumer: bool, keep: bool, taps: bool = True
+    ) -> None:
         """Queue ``frame`` for the taps, the history (``keep``) and the consumer."""
 
         def output() -> None:
-            for tap in self._frame_taps:
+            for tap in self._frame_taps if taps else ():
                 try:
                     tap(frame)
                 except Exception:
@@ -1883,7 +1965,11 @@ class AcquisitionEngine:
                 self._shown_times.append(time.perf_counter())
                 self._on_frame(frame)
 
-        self._queue(output, record)
+        self._queue(output, record, None if to_consumer else frame)
+
+    def displays(self, record: tuple[RawRecord, int, int] | None) -> None:
+        """The consumer gets a frame of these samples (see :attr:`_on_display`)."""
+        self._on_display, self._record_source = record, (self._device, self.calibration)
 
     def finish(self) -> None:
         """A single or segmented acquisition is complete."""
@@ -1970,10 +2056,10 @@ class AcquisitionEngine:
 
     def _stop_now(self) -> None:
         if self.acquisition is not None:
-            if self._delivering is not None:
+            if self._delivering is not None and self._delivering.record is not None:
                 # Stopped by a callback because of the frame it got: that one has to stay, and
                 # nothing that came later may replace it.
-                self.acquisition.shown = self._delivering
+                self.acquisition.end_with(self._delivering.record, self._delivering.held)
                 with self._lock:
                     self._outputs = deque(o for o in self._outputs if o.record is None)
             self._halt(RunState.STOPPED)
@@ -2003,14 +2089,32 @@ class AcquisitionEngine:
         device = self._device
         if device is None:
             raise DeviceNotFound("No oscilloscope is connected.")
-        if self.acquisition is None:
-            return function(device)
-        self._generation += 1
         try:
-            device.stop()
+            if self.acquisition is not None:
+                self._generation += 1
+                device.stop()
             return function(device)
+        except DeviceDisconnected as error:
+            # Whoever asked is not the one who can do something about it.
+            self._fail(error)
+            raise
         finally:
-            self._open_stream(resume=True)
+            if self.acquisition is not None:
+                self._open_stream(resume=True)
+
+    def _check_presence(self) -> None:
+        """Notice that the scope has gone while it is not sampling; a stream finds that out by itself."""
+        now = time.monotonic()
+        if self._device is None or self._state is RunState.DISCONNECTED or now < self._next_look:
+            return
+        self._next_look = now + _PRESENCE_INTERVAL
+        try:
+            present = getattr(self._device, "connected", True)
+        except Exception:
+            log.debug("the scope could not be looked for", exc_info=True)
+            return
+        if not present:
+            self._fail(DeviceDisconnected("The scope was disconnected.", UNPLUGGED_HINT))
 
     def _remove_stream_tap(self, tap: StreamTap) -> None:
         self._stream_taps = tuple(t for t in self._stream_taps if t is not tap)
@@ -2031,12 +2135,14 @@ class AcquisitionEngine:
             more = False
             if self.acquisition is not None:
                 more = self._step()
+            else:
+                self._check_presence()
             self._flush()
             if more or self._outputs:
                 continue
             acquisition = self.acquisition
             if acquisition is None:
-                self._wakeup.wait(None if not self._dirty else 0.02)
+                self._wakeup.wait(0.02 if self._dirty else _PRESENCE_INTERVAL if self._device else None)
             elif self._store is store and store is not None:
                 store.ring.wait_for(
                     store.ring.end + acquisition.quantum, acquisition.wait_seconds, ticket=ticket
@@ -2073,8 +2179,7 @@ class AcquisitionEngine:
     def _flush(self) -> None:
         """Run the queued callbacks."""
         while self._outputs:
-            output = self._outputs.popleft()
-            self._delivering = output.record
+            output = self._delivering = self._outputs.popleft()
             try:
                 output.call()
             except Exception:
@@ -2170,13 +2275,26 @@ class AcquisitionEngine:
                 lambda samples, discontinuity: self._receive(generation, samples, discontinuity),
                 lambda error: self._device_failed(generation, error),
             )
-            self._frozen = None
+            self._release_frozen()
         except Exception as exc:
             if not isinstance(exc, DeviceError):
                 log.exception("the device could not be started")
                 exc = DeviceError(f"The oscilloscope could not be started: {exc}")
             self._fail(exc)
         self._restarted = time.perf_counter()
+
+    def _release_frozen(self) -> None:
+        """A new acquisition has begun; the stopped record only stays on display until its first frame."""
+        record, self._frozen = self._frozen, None
+        if record is None:
+            return
+        if self._plan.mode in _ACCUMULATING:
+            self._on_display = None
+            return
+        if self._relocated is not None and not record.plan.roll:
+            _, trigger, triggered = self._relocated
+            record = _moved(record, trigger, triggered, self._plan)
+        self._on_display = record, record.start, record.end
 
     def _receive(self, generation: int, samples: np.ndarray, discontinuity: bool) -> None:
         """``on_data`` of the device, on its reader thread."""
@@ -2243,7 +2361,7 @@ class AcquisitionEngine:
     def _keep(self, acquisition: _Acquisition) -> None:
         """Freeze the data of an ending acquisition and show all of them, not only the screen.
 
-        An average or a segment stays on the display as it is.
+        An average or a segment stays on the display as it is, but it has to be the newest one.
         """
         frozen = self._freeze(acquisition)
         if frozen is None:
@@ -2251,12 +2369,14 @@ class AcquisitionEngine:
         settings, plan = acquisition.settings, acquisition.plan
         # The event on the display is the right one until the trigger settings change.
         self._relocated = _trigger_key(settings, plan), frozen.trigger, frozen.triggered
-        self._frozen, self._frozen_source = frozen, (self._device, self.calibration)
+        self._frozen, self._record_source = frozen, (self._device, self.calibration)
         accumulated = acquisition.accumulator is not None and acquisition.accumulator.count > 0
         if acquisition.shown is not None and acquisition.segments == 1 and not accumulated:
             # Filtering a long record takes a while; stop() does not have to wait for that.
             plan = replace(plan, mode=_plain(plan.mode))
             self._queue(lambda: self._show_frozen(frozen, settings, plan), frozen)
+        else:
+            acquisition.hand_over()
 
     def _show_frozen(self, record: RawRecord, settings: ScopeSettings, plan: AcquisitionPlan) -> None:
         if self._frozen is record:  # else a new acquisition has begun in the meantime
@@ -2284,20 +2404,25 @@ class AcquisitionEngine:
                 False,
                 acquisition.store.time_of(zero),
                 acquisition.store.wall_time_of(zero),
+                settings=acquisition.settings,
             )
         elif shown.start < ring.first and not plan.roll:
             return shown  # overwritten since; the copy made for the frame is all there is
         limit = max(self.frozen_limit * plan.frame_decimation, shown.end - shown.start)
         limit = min(limit, ring.capacity)
         if plan.roll:
-            # Everything up to the last sample, with whatever was lost in between.
+            # Everything up to the last sample, with whatever was lost in between.  This one is at the
+            # right edge of the screen now; from here on the times of all samples are fixed.
             store, last = acquisition.store, ring.end
             first = store.start_of(last, limit)
-            gaps, age = store.gaps_between(first, last), (last - 1 - shown.zero) / plan.storage_rate
+            zero = last - (1.0 - plan.position) * plan.screen_seconds * plan.storage_rate
+            gaps, age = store.gaps_between(first, last), (last - 1 - zero) / plan.storage_rate
             return replace(
                 shown,
                 data=ring.read_all(first, last),
                 start=first,
+                trigger=zero - acquisition.delay,
+                zero=zero,
                 stream_time=store.time_of(last - 1) - age,
                 wall_time=store.wall_time_of(last - 1) - age,
                 overrun=shown.overrun or bool(gaps),
@@ -2311,38 +2436,36 @@ class AcquisitionEngine:
         return replace(shown, data=ring.read_all(first, last), start=first)
 
     def _frozen_calibration(self) -> Calibration:
-        """That of the device the stopped record is from, even if it has been unplugged since.
+        """That of the device the record on display is from, even if it has been unplugged since.
 
         As long as the device is there, a new calibration also corrects the stopped record.
         """
-        device, calibration = self._frozen_source
+        device, calibration = self._record_source
         return self.calibration if device is self._device else calibration
 
-    def _frozen_frame(self, record: RawRecord, settings: ScopeSettings, target: AcquisitionPlan) -> Frame:
-        plan = _adapted(target, record.plan)
-        rate, calibration = plan.storage_rate, self._frozen_calibration()
-        averages = 1
-        if record.plan.roll:
-            zero = record.end - (1.0 - plan.position) * plan.screen_seconds * rate
-            record = replace(record, zero=zero, stream_time=record.stream_time + (zero - record.zero) / rate)
-            start = record.start
-            if not record.gaps:
-                start += (record.end - record.start) % plan.frame_decimation
-            traces = build_traces(record, start, record.end, settings, plan, calibration, roll=True)
-        else:
+    def _frozen_frame(
+        self,
+        record: RawRecord,
+        settings: ScopeSettings,
+        target: AcquisitionPlan,
+        span: tuple[int, int] | None = None,
+    ) -> Frame:
+        """A record as one frame: all of it, or the samples ``span`` with t = 0 where it is."""
+        plan, roll = _adapted(target, record.plan), record.plan.roll
+        calibration, averages, accumulated = self._frozen_calibration(), 1, None
+        if span is None and not roll:
             record = self._relocate(record, settings, plan)
-            accumulated = None
             if plan.mode in _ACCUMULATING and plan.segments <= 1:
                 accumulated = self._accumulate_again(record, settings, plan)
-            if accumulated and accumulated.count:
-                traces, averages = accumulated.output(settings), accumulated.count
-            else:
-                n = plan.frame_decimation
-                first = record.start + (math.floor(record.zero) - record.start) % n
-                traces = build_traces(record, first, record.end, settings, plan, calibration)
-        frame = self.new_frame(
-            record, traces, settings, averages=averages, roll=record.plan.roll, repeat=True
-        )
+        if accumulated and accumulated.count:
+            traces, averages = accumulated.output(settings), accumulated.count
+        else:
+            first, last = span or (record.start, record.end)
+            if not record.gaps:
+                # The groups of samples that are reduced to one are the same as in the first frame.
+                first += ((last if roll else math.floor(record.zero)) - first) % plan.frame_decimation
+            traces = build_traces(record, first, last, settings, plan, calibration, roll=roll)
+        frame = self.new_frame(record, traces, settings, averages=averages, roll=roll, repeat=True)
         frame.sample_rate = plan.effective_rate
         return frame
 
@@ -2389,7 +2512,7 @@ class AcquisitionEngine:
 
     def _relocate(self, record: RawRecord, settings: ScopeSettings, plan: AcquisitionPlan) -> RawRecord:
         """Move t = 0 to the event nearest to the present one that fits the trigger settings."""
-        rate, key = plan.storage_rate, _trigger_key(settings, plan)
+        key = _trigger_key(settings, plan)
         cached = self._relocated
         if cached is None or cached[0] != key:
             trigger, triggered = record.trigger, record.triggered
@@ -2400,17 +2523,7 @@ class AcquisitionEngine:
                     log.warning("trigger search in the stopped record failed: %s", exc)
                     triggered = False
             cached = self._relocated = key, trigger, triggered
-        _, trigger, triggered = cached
-        zero = trigger + plan.delay_s * rate
-        moved = (zero - record.zero) / rate
-        return replace(
-            record,
-            trigger=trigger,
-            zero=zero,
-            triggered=triggered,
-            stream_time=record.stream_time + moved,
-            wall_time=record.wall_time + moved,
-        )
+        return _moved(record, *cached[1:], plan)
 
     def _nearest_event(
         self, record: RawRecord, settings: ScopeSettings, plan: AcquisitionPlan

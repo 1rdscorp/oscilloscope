@@ -49,6 +49,7 @@ from ..core.types import (
     to_dict,
 )
 from ..decoders.base import Annotation
+from ..dsp.mask import Mask
 from .paths import FileError, atomic_path, read_error
 
 log = logging.getLogger(__name__)
@@ -134,6 +135,24 @@ def settings_from_json(data: Any) -> ScopeSettings:
     settings.decoders = [d for d in settings.decoders if d is not None]
     settings.spectrum.sources = [s for s in settings.spectrum.sources if isinstance(s, str)]
     return settings
+
+
+def pack_mask(mask: Mask | None) -> dict[str, Any]:
+    """The mask of the mask test as ``extra`` of a session or of the saved state."""
+    return {"mask": mask.to_json()} if mask is not None else {}
+
+
+def unpack_mask(extra: Mapping[str, Any]) -> Mask | None:
+    """The mask in ``extra``, None if there is none or if it is damaged."""
+    data = extra.get("mask")
+    if not data:
+        return None
+    try:
+        # Files of failed waveforms hold the mask as an object instead of a text.
+        return Mask.from_json(data) if isinstance(data, str) else Mask.from_dict(data)
+    except (TypeError, ValueError) as error:
+        log.warning("the mask was left out: %s", error)
+        return None
 
 
 def local_time(unix: float) -> str:

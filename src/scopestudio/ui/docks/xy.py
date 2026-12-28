@@ -30,7 +30,7 @@ from scopestudio.ui.docks.common import (
     Throttle,
     ToolRow,
     TraceCombo,
-    screen_window,
+    shown_window,
     trace_problem,
 )
 from scopestudio.ui.plots import ThemedPlot
@@ -259,7 +259,9 @@ class XyPanel(Panel):
         layout.addWidget(self.curve_row)
         layout.addWidget(splitter, 1)
         self._show_figures = Throttle(self, 150, self._fill_table)
-        state.watch("xy", self._sources_changed)
+        state.watch("xy", self._settings_changed)
+        # Moving the screen along a stopped record makes no new result.
+        state.watch("timebase", self._submit, now=False)
         theme.notifier.changed.connect(self._restyle)
 
     # -- construction ------------------------------------------------------------------
@@ -324,23 +326,16 @@ class XyPanel(Panel):
             "Component tester: convert the voltages at a series resistor to a current",
             checkable=True,
         )
-        self.iv.setChecked(preference("xy/iv", False))
-        self.iv.toggled.connect(partial(self._remember, "iv"))
-        self.toolbar.add(self.iv)
+        self.toolbar.add(state.bind(self.iv, "xy.component_test"))
         self._build_curve_row()
 
     def _build_curve_row(self) -> None:
-        preference = self.state.preference
         self.curve_row = ToolRow()
         self.wiring = ComboBox([(key, label) for key, (label, _) in WIRINGS.items()])
-        self.wiring.set_data(preference("xy/wiring", "low"))
-        self.wiring.picked.connect(partial(self._remember, "wiring"))
-        self.curve_row.add(self.wiring, "Circuit")
+        self.curve_row.add(self.state.bind(self.wiring, "xy.circuit"), "Circuit")
         self.resistor = NumberField("Ω", 0.001, 1e9)
-        self.resistor.setValue(preference("xy/resistor", 1000.0))
         self.resistor.setToolTip("Series resistor, 1 mΩ to 1 GΩ. Its tolerance is that of the current.")
-        self.resistor.valueChanged.connect(partial(self._remember, "resistor"))
-        self.curve_row.add(self.resistor, "Resistor")
+        self.curve_row.add(self.state.bind(self.resistor, "xy.series_ohm"), "Resistor")
         self.formula = self.curve_row.add(dim_label())
         self._show_controls()
 
@@ -360,10 +355,7 @@ class XyPanel(Panel):
     def _remember(self, name: str, value: object) -> None:
         self.state.preferences.setValue(f"xy/{name}", value)
         self._show_controls()
-        if name in ("wiring", "iv", "resistor"):
-            self._restart()
-        elif name == "square":
-            self._auto_fit = True
+        if name == "square":
             self._restart()
         self._submit()
 
@@ -371,12 +363,14 @@ class XyPanel(Panel):
         xy = self.state.settings.xy
         self.state.set_many({"xy.x": xy.y, "xy.y": xy.x})
 
-    def _sources_changed(self) -> None:
+    def _settings_changed(self) -> None:
+        self._show_controls()
         self._restart()
         self._submit()
 
     def _restart(self) -> None:
         """The axes mean something else now: forget the picture and the scale."""
+        self._job.cancel()
         self._engine.clear_wanted = True
         self._figure = None
         self._auto_fit = True
@@ -415,14 +409,16 @@ class XyPanel(Panel):
         traces = latest.frame.traces if latest is not None else {}
         x, y = traces.get(xy.x), traces.get(xy.y)
         problem = trace_problem(self.state, xy.x, x) or trace_problem(self.state, xy.y, y)
-        if problem or not self.isVisible():
+        if problem or not self.seen:
+            self._job.cancel()
             self._explain(problem or "Waiting for data.")
             return
-        whole = self.part.currentData() == "record" or latest.frame.roll
+        rolling = latest.frame.roll and self.state.instrument.running  # there is nothing besides the screen
+        whole = self.part.currentData() == "record" or rolling
         request = _Request(
             x=x,
             y=y,
-            window=None if whole else screen_window(self.state.settings),
+            window=None if whole else shown_window(self.state.settings),
             curve=self.wiring.currentData() if self._converts(y) else "",
             resistor=self.resistor.value(),
             density=self.view.button("density").isChecked(),

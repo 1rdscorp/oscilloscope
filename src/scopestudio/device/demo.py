@@ -91,6 +91,14 @@ class SignalInfo:
     line: str = ""  # which line of a pair this channel carries, e.g. "SDA"
 
 
+@dataclass(frozen=True)
+class SavedSignals:
+    """What :meth:`DemoDevice.save_signals` returns."""
+
+    sources: dict[str, SignalSource]
+    signals: dict[str, SignalInfo]
+
+
 @dataclass
 class _Stream:
     """One run of the reader thread."""
@@ -144,7 +152,8 @@ class DemoDevice(ScopeDevice):
 
     # ---------------------------------------------------------------- virtual generator
 
-    def set_signal(self, channel: str, key: str, **params: Any) -> None:
+    # A signal may have a parameter of the same name as one of these, such as the channel of MIDI.
+    def set_signal(self, channel: str, key: str, /, **params: Any) -> None:
         """Connect a single-line signal to ``channel``.  Takes effect at once, also while running.
 
         Raises ValueError for unknown keys, unknown parameters and values out of range.
@@ -160,7 +169,7 @@ class DemoDevice(ScopeDevice):
         self._sources[channel] = definition.build(**values).limited(BANDWIDTH)
         self._signals[channel] = SignalInfo(key, definition.label, values)
 
-    def set_pair(self, key: str, **params: Any) -> None:
+    def set_pair(self, key: str, /, **params: Any) -> None:
         """Connect a two-line signal: its first line to CH1 and the second to CH2."""
         definition = PAIRS.get(key)
         if definition is None:
@@ -177,6 +186,14 @@ class DemoDevice(ScopeDevice):
     def signal(self, channel: str) -> SignalInfo:
         """What is connected to ``channel`` at the moment."""
         return self._signals[channel]
+
+    def save_signals(self) -> SavedSignals:
+        """What is connected to both channels, for :meth:`restore_signals`."""
+        return SavedSignals(dict(self._sources), dict(self._signals))
+
+    def restore_signals(self, saved: SavedSignals) -> None:
+        """Connect the signals again that :meth:`save_signals` has returned."""
+        self._sources, self._signals = dict(saved.sources), dict(saved.signals)
 
     def load_scenario(self, name: str, settings: ScopeSettings | None = None) -> ScopeSettings:
         """Connect the signals of ``SCENARIOS[name]`` and return matching scope settings."""

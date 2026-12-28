@@ -28,8 +28,10 @@ from scopestudio import APP_NAME, __version__
 from scopestudio.automation.scpi import (
     DEFAULT_HOST,
     DEFAULT_PORT,
+    SOURCES,
     ScpiServer,
     annotation_dict,
+    decoder_options,
     screen_range,
     settings_table,
 )
@@ -43,6 +45,7 @@ from scopestudio.automation.script import (
 )
 from scopestudio.core import types as T
 from scopestudio.core.units import format_compact, parse_si
+from scopestudio.decoders import REGISTRY as DECODERS
 from scopestudio.decoders import decoder_list
 from scopestudio.decoders.base import Annotation
 from scopestudio.device.base import DeviceError
@@ -53,7 +56,10 @@ from scopestudio.io.exporters import EXPORTERS, export
 from scopestudio.io.importers import ImportOptions, import_file
 from scopestudio.io.paths import FileError, read_error
 from scopestudio.io.presets import PresetStore
-from scopestudio.io.session import dump_json, settings_from_json
+from scopestudio.io.session import dump_json
+
+#: Rows of decoded data, and those that are printed without --rows.
+ROWS = ("bits", "data", "frame", "warning")
 
 EXIT_OK, EXIT_ERROR, EXIT_USAGE, EXIT_TIMEOUT, EXIT_INTERRUPTED = 0, 1, 2, 3, 130
 
@@ -116,6 +122,37 @@ def _names(text: str) -> list[str]:
     return [name.strip().upper() for name in text.split(",") if name.strip()]
 
 
+def _traces(text: str) -> list[str]:
+    names = _names(text)
+    for name in names:
+        if name not in SOURCES:
+            raise argparse.ArgumentTypeError(f"{name!r} is not a trace, use some of {', '.join(SOURCES)}")
+    return names
+
+
+def _rows(text: str) -> list[str]:
+    rows = [name.lower() for name in _names(text)]
+    if not rows or not set(rows) <= set(ROWS):
+        raise argparse.ArgumentTypeError(f"{text!r} is not a list of rows, use some of {', '.join(ROWS)}")
+    return rows
+
+
+def _whole_number(low: int, high: float = math.inf) -> Callable[[str], int]:
+    """Type of an argument between ``low`` and ``high``."""
+
+    def parse(text: str) -> int:
+        try:
+            value = int(text)
+        except ValueError:
+            value = None
+        if value is None or not low <= value <= high:
+            limits = f"from {low} to {high}" if math.isfinite(high) else f"of at least {low}"
+            raise argparse.ArgumentTypeError(f"{text!r} is not a whole number {limits}")
+        return value
+
+    return parse
+
+
 def _pairs(entries: Iterable[str], example: str) -> dict[str, str]:
     """``["ch1.probe=10"]`` -> ``{"ch1.probe": "10"}``"""
     result = {}
@@ -155,7 +192,7 @@ def _add_export_options(parser: argparse.ArgumentParser) -> None:
     parser.add_argument(
         "--format", choices=sorted(EXPORTERS), help="format of the file (default: by its ending)"
     )
-    parser.add_argument("--traces", type=_names, metavar="CH1,CH2", help="write only these traces")
+    parser.add_argument("--traces", type=_traces, metavar="CH1,CH2", help="write only these traces")
     parser.add_argument(
         "--start", type=_time, metavar="TIME", help="first time to write; the trigger is at 0"
     )
@@ -207,7 +244,11 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("-o", "--output", action="append", required=True, metavar="FILE", help="file to write, may be repeated; the ending chooses the format (also .pdf for a report); - is standard output")  # fmt: skip
     p.add_argument("--whole-record", action="store_true", help="write everything that was in the memory, up to 4 million samples, instead of what the screen would show")  # fmt: skip
     p.add_argument(
-        "--count", type=int, default=1, metavar="N", help="capture N records; the files are numbered"
+        "--count",
+        type=_whole_number(1),
+        default=1,
+        metavar="N",
+        help="capture N records; the files are numbered",
     )
     _add_capture_options(p)
     _add_export_options(p)
@@ -216,7 +257,9 @@ def build_parser() -> argparse.ArgumentParser:
     p = add("measure", _measure, "measure and print values", 'Without names it prints the measurements of the set-up, else frequency, peak-peak, mean and RMS of CH1. "list measurements" shows all names.')  # fmt: skip
     p.add_argument("items", nargs="*", metavar="[SOURCE.]NAME", help="for example freq, CH2.vpp, MATH1.vrms or CH1-CH2.phase_rr")  # fmt: skip
     p.add_argument("--format", choices=("text", "csv", "json"), default="text", help="text has units, csv one row and json one object per record")  # fmt: skip
-    p.add_argument("--repeat", type=int, default=1, metavar="N", help="number of records; 0 = until Ctrl+C")
+    p.add_argument(
+        "--repeat", type=_whole_number(0), default=1, metavar="N", help="number of records; 0 = until Ctrl+C"
+    )
     p.add_argument(
         "--interval", type=_seconds, default=0.0, metavar="SECONDS", help="time between two records"
     )
@@ -228,9 +271,11 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("protocol", nargs="?", default="", help="for example uart, i2c, spi or can")
     p.add_argument("--line", action="append", default=[], metavar="LINE=CH1", help="connect a line of the protocol to a channel, e.g. scl=CH2")  # fmt: skip
     p.add_argument("--option", action="append", default=[], metavar="NAME=VALUE", help="option of the decoder, e.g. baud=9600")  # fmt: skip
-    p.add_argument("--rows", type=lambda t: [r.lower() for r in _names(t)], default=["data", "frame", "warning"], metavar="ROWS", help="of bits,data,frame,warning (default: all but bits)")  # fmt: skip
+    p.add_argument("--rows", type=_rows, default=list(ROWS[1:]), metavar="ROWS", help=f"of {','.join(ROWS)} (default: all but bits)")  # fmt: skip
     p.add_argument("--format", choices=("text", "csv", "json"), default="text")
-    p.add_argument("--repeat", type=int, default=1, metavar="N", help="number of records; 0 = until Ctrl+C")
+    p.add_argument(
+        "--repeat", type=_whole_number(0), default=1, metavar="N", help="number of records; 0 = until Ctrl+C"
+    )
     _add_input_option(p)
     _add_capture_options(p)
     _add_device_options(p)
@@ -248,9 +293,9 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--sample-rate", type=_rate, default=0.0, metavar="RATE", help="for files without a time column")  # fmt: skip
     _add_export_options(p)
 
-    p = add("scpi", _scpi, "run a SCPI server without a window until Ctrl+C", "The commands are described in docs/SCPI.md.")  # fmt: skip
+    p = add("scpi", _scpi, "run a SCPI server without a window until Ctrl+C", "The scope is running from the start. The commands are described in docs/SCPI.md.")  # fmt: skip
     p.add_argument("--host", default=DEFAULT_HOST, help=f"address to listen on (default: {DEFAULT_HOST}, this computer only)")  # fmt: skip
-    p.add_argument("--port", type=int, default=DEFAULT_PORT, help=f"TCP port (default: {DEFAULT_PORT}); 0 = any free one")  # fmt: skip
+    p.add_argument("--port", type=_whole_number(0, 65535), default=DEFAULT_PORT, help=f"TCP port (default: {DEFAULT_PORT}); 0 = any free one")  # fmt: skip
     _add_device_options(p)
 
     p = add("script", _script, "run a Python script with the object scope", "The script runs with all your rights: only run scripts you trust. See docs/SCRIPTING.md.")  # fmt: skip
@@ -276,40 +321,71 @@ def build_parser() -> argparse.ArgumentParser:
 # --------------------------------------------------------------------------------------
 
 
-def _read_settings(path: str) -> T.ScopeSettings:
+def _read_json(path: Path) -> Any:
     try:
-        data = json.loads(Path(path).read_text(encoding="utf-8")) if path.lower().endswith(".json") else None
-    except (OSError, ValueError):
-        data = None  # the importer explains it better
-    if isinstance(data, dict) and "ch1" in data:
-        return settings_from_json(data)
+        return json.loads(path.read_text(encoding="utf-8-sig"))
+    except OSError as error:
+        raise read_error(path, error) from error
+    except (ValueError, RecursionError) as error:
+        raise FileError(f"{path} is no valid JSON: {error}.") from error
+
+
+def _apply_settings_file(scope: ScopeApi, path: str) -> None:
+    """Settings as JSON, all or some of them, or those in a file with waveforms."""
+    data = _read_json(Path(path)) if path.lower().endswith(".json") else {"format": "not JSON"}
+    if not isinstance(data, dict):
+        raise FileError(f"{path} holds no settings.")
+    if "format" not in data:  # an exported waveform says what it is
+        try:
+            scope.set(data)
+        except ScopeError as error:
+            raise FileError(f"{path}: {error}", 'See "scopestudio-cli list settings".') from error
+        return
     settings = import_file(path).settings
     if settings is None:
         raise FileError(f"{path} holds no settings.")
-    return settings
+    scope.instrument.apply_settings(settings)
+
+
+def _check_setup(args: argparse.Namespace) -> None:
+    """Find names that do not exist before a device is opened."""
+    if args.scenario and args.scenario not in {row["name"] for row in _scenario_rows()}:
+        raise UsageError(f'there is no scenario {args.scenario!r}, see "scopestudio-cli list scenarios"')
+    if args.preset:
+        try:
+            PresetStore().get(args.preset)
+        except KeyError:
+            raise UsageError(
+                f'there is no preset {args.preset!r}, see "scopestudio-cli list presets"'
+            ) from None
 
 
 def _apply_settings(scope: ScopeApi, args: argparse.Namespace) -> None:
-    instrument = scope.instrument
     if args.settings:
-        instrument.apply_settings(_read_settings(args.settings))
+        _apply_settings_file(scope, args.settings)
     if args.scenario:
         scope.scenario(args.scenario)
     if args.preset:
         scope.preset(args.preset)
     changes = _pairs(args.changes, "PATH=VALUE, e.g. ch1.volts_per_div=500m")
     if changes:
-        try:
-            scope.set(changes)
-        except ScopeError as error:
-            raise UsageError(str(error)) from error
+        _set(scope, changes)
     if args.autoset and not scope.autoset():
         _say("Auto set found no signal; the default settings are used.")
+
+
+def _set(scope: ScopeApi, changes: dict[str, Any]) -> None:
+    """Settings from the arguments."""
+    try:
+        scope.set(changes)
+    except ScopeError as error:
+        raise UsageError(str(error)) from error
 
 
 @contextlib.contextmanager
 def _open(args: argparse.Namespace) -> Iterator[ScopeApi]:
     """The connected and configured scope, or a file that takes its place."""
+    _check_setup(args)
     instrument = Instrument()
     instrument.subscribe("error", lambda error: _say(f"Problem: {error}"))
     scope = ScopeApi(instrument, folder=Path.cwd())
@@ -335,7 +411,6 @@ def _next_record(scope: ScopeApi, args: argparse.Namespace) -> None:
         scope.single()
         scope.force()
         scope.wait(args.timeout)
-        scope.stop()
     else:
         scope.capture(args.timeout)
 
@@ -466,12 +541,11 @@ def _numbered(path: str, number: int, count: int) -> str:
 
 
 def _capture(args: argparse.Namespace) -> int:
-    if args.count < 1:
-        raise UsageError("--count must be at least 1")
     _check_targets(args)
     with _open(args) as scope:
         for number in range(args.count):
             _next_record(scope, args)
+            _check_sources(scope, args.traces or ())
             for output in args.output:
                 _write_capture(scope, _numbered(output, number, args.count), args)
     return EXIT_OK
@@ -486,18 +560,37 @@ def _check_targets(args: argparse.Namespace) -> None:
             raise UsageError(f"{output}: unknown ending, use one of {', '.join(sorted(known))} or --format")
         if output != "-" and not Path(output).absolute().parent.is_dir():
             raise UsageError(f"{output}: there is no such folder")
+    _check_range(args)
+
+
+def _check_range(args: argparse.Namespace) -> None:
+    if args.start is not None and args.stop is not None and args.start >= args.stop:
+        raise UsageError("--start must be before --stop")
+
+
+def _check_sources(scope: ScopeApi, names: Iterable[str], from_file: bool = False) -> None:
+    """A source without a waveform is a mistake, and not just a value that cannot be measured."""
+    result = scope.instrument.last
+    for source in names:
+        if source in result.frame.traces:
+            continue
+        reason = result.errors.get(source, "")
+        if not reason and source.startswith("MATH"):
+            reason = f"switch it on with --set math.{int(source[-1]) - 1}.enabled=on"
+        elif not reason and source in T.CHANNELS and not from_file:
+            reason = f"switch it on with --set {source.lower()}.enabled=on"
+        raise UsageError(f"there is no waveform of {source}" + (f": {reason}" if reason else ""))
 
 
 def _write_capture(scope: ScopeApi, output: str, args: argparse.Namespace) -> None:
     result, suffix = scope.instrument.last, Path(output).suffix.lower()
     if suffix == ".pdf" and not args.format:
-        scope.save(output, traces=args.traces)
-        _say(f"Saved {output}")
+        _write_report(scope, output, args)
         return
     frame, options = result.frame, {**export_details(result, scope.instrument), **_export_options(args)}
     everything = args.whole_record or "s6022" in (args.format, suffix.lstrip("."))
     if not everything and args.start is None and args.stop is None:
-        options["t_start"], options["t_stop"] = screen_range(result.settings)
+        options["t_start"], options["t_stop"] = screen_range(scope.instrument)
     if output == "-":
         _export_to_stdout(frame, args.format or "csv", options)
         return
@@ -505,6 +598,24 @@ def _write_capture(scope: ScopeApi, output: str, args: argparse.Namespace) -> No
     for notice in saved.notices:
         _say(f"Note: {notice}")
     _say(f"Saved {saved.path}")
+
+
+def _write_report(scope: ScopeApi, output: str, args: argparse.Namespace) -> None:
+    """The picture in a report shows the part that was asked for; the rest tells about the whole record."""
+    options: dict[str, Any] = {"traces": args.traces}
+    if args.whole_record or args.start is not None or args.stop is not None:
+        traces = scope.instrument.last.frame.traces.values()
+        begin, end = min(t.t0 for t in traces), max(t.t0 + t.duration for t in traces)
+        first, last = (begin, end) if args.whole_record else screen_range(scope.instrument)
+        start, stop = first if args.start is None else args.start, last if args.stop is None else args.stop
+        if max(start, begin) >= min(stop, end):
+            raise FileError(
+                "There are no samples in this time range.",
+                f"The record begins at {format_compact(begin, 's')} and ends at {format_compact(end, 's')}.",
+            )
+        options["time_range"] = start, stop
+    scope.save(output, **options)
+    _say(f"Saved {output}")
 
 
 def _export_to_stdout(frame: T.Frame, key: str, options: dict[str, Any]) -> None:
@@ -522,17 +633,29 @@ def _parse_item(text: str) -> T.MeasurementRequest:
     sources, dot, kind = text.rpartition(".")
     if kind not in MEASUREMENTS:
         raise UsageError(f'there is no measurement {kind!r}, see "scopestudio-cli list measurements"')
-    first, _, second = (sources.upper() if dot else "CH1").partition("-")
+    first, dash, second = (sources.upper() if dot else "CH1").partition("-")
+    for source in (first, second) if dash else (first,):
+        if source not in SOURCES:
+            raise UsageError(f"{text}: there is no source {source!r}, use one of {', '.join(SOURCES)}")
+    if dash and not MEASUREMENTS[kind].two_channel:
+        raise UsageError(f"{text}: {kind} measures one source, not two")
+    if MEASUREMENTS[kind].two_channel and not dash:
+        if first not in T.CHANNELS:
+            raise UsageError(f"{text}: {kind} compares two sources, write for example {first}-CH2.{kind}")
+        second = next(channel for channel in T.CHANNELS if channel != first)
     return T.MeasurementRequest(kind, first, second)
 
 
 def _measure(args: argparse.Namespace) -> int:
     requests = [_parse_item(item) for item in args.items]
     with _open(args) as scope:
-        requests = requests or [r for r in scope.instrument.settings.measurements if r.enabled]
-        requests = requests or [_parse_item(kind) for kind in ("freq", "vpp", "vavg", "vrms")]
+        chosen = [] if requests else [r for r in scope.instrument.settings.measurements if r.enabled]
+        requests = requests or chosen or [_parse_item(kind) for kind in ("freq", "vpp", "vavg", "vrms")]
         printer = {"text": _print_text_values, "csv": _print_csv_values, "json": _print_json_values}
         for number in _repeat(scope, args):
+            if not chosen:
+                sources = [name for r in requests for name in (r.source, r.source2) if name]
+                _check_sources(scope, sources, from_file=bool(args.input))
             values = [scope.measure(r.kind, r.source, r.source2) for r in requests]
             printer[args.format](scope, requests, values, number)
             sys.stdout.flush()
@@ -579,21 +702,37 @@ def _decode(args: argparse.Namespace) -> int:
     options = _pairs(args.option, "NAME=VALUE, e.g. baud=9600")
     if (lines or options) and not args.protocol:
         raise UsageError("--line and --option need a protocol")
-    errors = 0
+    if args.protocol:
+        _check_protocol(args.protocol, lines, options)
+    errors, failed = 0, False
     with _open(args) as scope:
         if not args.protocol and not any(d.enabled for d in scope.instrument.settings.decoders):
             raise UsageError('name a protocol, see "scopestudio-cli list protocols"')
         for number in _repeat(scope, args):
             found = scope.decode(args.protocol, lines, **options)
             if not args.protocol:
-                for problem in scope.instrument.last.errors.values():
+                for name, problem in scope.instrument.last.errors.items():
+                    failed = failed or name.startswith("decoder")
                     _say(f"Problem: {problem}")
             errors += sum(a.error for a in found)
             _print_annotations(found, args, number)
             sys.stdout.flush()
     if errors:
         _say(f"{errors} protocol error{'s' if errors > 1 else ''}")
-    return EXIT_OK
+    return EXIT_ERROR if failed else EXIT_OK
+
+
+def _check_protocol(protocol: str, lines: dict[str, str], options: dict[str, str]) -> None:
+    try:
+        decoder_options(protocol, options)
+    except ValueError as error:
+        raise UsageError(f'{error} See "scopestudio-cli list protocols".') from error
+    known = [line.key for line in DECODERS[protocol].lines]
+    for line, source in lines.items():
+        if line not in known:
+            raise UsageError(f"{protocol} has no line {line!r}, use one of {', '.join(known)}")
+        if source.upper() not in SOURCES:
+            raise UsageError(f"{line}={source}: there is no such trace, use one of {', '.join(SOURCES)}")
 
 
 def _print_annotations(found: list[Annotation], args: argparse.Namespace, number: int) -> None:
@@ -627,7 +766,7 @@ def _record(args: argparse.Namespace) -> int:
         raise UsageError("--duration must be longer than 0")
     with _open(args) as scope:
         if args.rate:
-            scope.set("timebase.sample_rate", args.rate)
+            _set(scope, {"timebase.sample_rate": args.rate})
         last_shown = 0.0
 
         def show(status: Any) -> None:
@@ -649,6 +788,7 @@ def _record(args: argparse.Namespace) -> int:
 
 
 def _convert(args: argparse.Namespace) -> int:
+    _check_range(args)
     options = _export_options(args)
     if args.source.lower().endswith(".s6rec") and args.target != "-":
         return _convert_recording(args, options)
@@ -701,10 +841,11 @@ def _scpi(args: argparse.Namespace) -> int:
             _say(f"The server cannot listen on {args.host} port {args.port}: {error}.")
             _say("Choose another port with --port, or stop the program that uses it.")
             return EXIT_ERROR
-        _say(f"SCPI server on {host} port {port}. Press Ctrl+C to stop.")
-        if host not in ("127.0.0.1", "::1"):
-            _say("Everybody in your network can now control the scope; there is no password.")
         try:
+            scope.run()
+            _say(f"SCPI server on {host} port {port}. Press Ctrl+C to stop.")
+            if host not in ("127.0.0.1", "::1"):
+                _say("Everybody in your network can now control the scope; there is no password.")
             _wait_for_signal()
         finally:
             server.stop()

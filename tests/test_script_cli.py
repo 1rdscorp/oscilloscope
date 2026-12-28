@@ -61,7 +61,7 @@ def scope(instrument, tmp_path):
         ("trigger.type", "pulse", T.TriggerType.PULSE), ("trigger.type", "PULSE", T.TriggerType.PULSE),
         ("trigger.coupling", "lf_reject", T.TriggerCoupling.LF_REJECT), ("spectrum.window", "FLATTOP", "flattop"),
         ("ch1.label", "12", "12"), ("spectrum.sources", '["CH2"]', ["CH2"]), ("ch1.probe", 10, 10.0),
-        ("trigger.serial.options.baud", "9600", 9600), ("trigger.serial.options.parity", "even", "even"),
+        ("trigger.serial.options.baud", "9600", 9600.0), ("trigger.serial.options.parity", "even", "even"),
         ("math.1.expression", "CH1*2", "CH1*2"), ("ch1.hw_range", 5, 5),
     ],
 )  # fmt: skip
@@ -491,8 +491,8 @@ def test_capture_mistakes(run_cli):
     assert "no such folder" in run_cli("capture", "--demo", "-o", "x/a.csv", code=2).err
     assert "foo" in run_cli("capture", "--demo", "-o", "a.csv", "--set", "foo.bar=1", code=2).err
     assert "PATH=VALUE" in run_cli("capture", "--demo", "-o", "a.csv", "--set", "foo", code=2).err
-    assert "no preset" in run_cli("capture", "--demo", "-o", "a.csv", "--preset", "foo", code=1).err
-    assert "Unknown scenario" in run_cli("capture", "--scenario", "foo", "-o", "a.csv", code=1).err
+    assert "no preset" in run_cli("capture", "--demo", "-o", "a.csv", "--preset", "foo", code=2).err
+    assert "no scenario" in run_cli("capture", "--scenario", "foo", "-o", "a.csv", code=2).err
     never = ("--set", "trigger.mode=normal", "--set", "trigger.level=4", "--timeout", "200ms")
     assert "no trigger" in run_cli("capture", "--demo", "-o", "a.csv", *never, code=3).err
     assert "No oscilloscope" in run_cli("capture", "-o", "a.csv", code=1).err
@@ -537,7 +537,7 @@ def test_decode_command(run_cli, tmp_path):
     assert {"data", "frame"} <= {a["row"] for a in found}
     rows = list(csv.reader(io.StringIO(run_cli("decode", "uart", "--input", "u.s6022", "--rows", "frame", "--format", "csv").out)))  # fmt: skip
     assert rows[0][0] == "record" and {row[3] for row in rows[1:]} == {"frame"}
-    assert "banana" in run_cli("decode", "banana", "--input", "u.s6022", code=1).err
+    assert "banana" in run_cli("decode", "banana", "--input", "u.s6022", code=2).err
     run_cli("decode", "--demo", "--option", "baud=1", code=2)
 
 

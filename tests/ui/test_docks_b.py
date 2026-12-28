@@ -559,10 +559,10 @@ def test_mask_failure_stops_beeps_and_saves(mask_test, state, qtbot, monkeypatch
     qtbot.waitUntil(lambda: not state.instrument.running and mask_test.saver.saved == 1, timeout=WAIT)
     assert beeps == [1]
     (path,) = mask_test.saver.folder().glob("*.s6022")
-    from scopestudio.io.session import load_session
+    from scopestudio.io.session import load_session, unpack_mask
 
     session = load_session(path)
-    assert "CH1" in session.frame.traces and session.extra["mask"]["name"]
+    assert "CH1" in session.frame.traces and unpack_mask(session.extra).name
 
 
 def test_failures_are_saved_a_hundred_times_at_most(state, monkeypatch):
@@ -733,7 +733,7 @@ def test_clock_jitter_uses_one_slope(state, show, qtbot):
     qtbot.waitUntil(lambda: "Clock signal" in panel.note.text(), timeout=WAIT)
     assert panel._report.result.frequency == pytest.approx(1e6 / 100.3, rel=1e-4)
     type_value(qtbot, panel.loop, "100")
-    assert float(state.preferences.value("jitter/loop_hz")) == 100.0
+    assert state.settings.jitter.loop_hz == 100.0
     publish(state, qtbot, trace(np.zeros(1000)), seq=2)
     qtbot.waitUntil(lambda: "Too few edges" in panel.note.text(), timeout=WAIT)
     assert panel.facts.text("rms") == "---"

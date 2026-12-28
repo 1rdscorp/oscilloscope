@@ -53,7 +53,7 @@ from scopestudio.ui.docks.common import (
     VerticalScroll,
     available_traces,
     follow,
-    screen_window,
+    shown_window,
     trace_icon,
     trace_label,
 )
@@ -469,8 +469,7 @@ class MathRow:
         if trace is None:
             self.state.message.emit(f"{self.key} shows nothing yet. Switch it on first.", 4000)
             return
-        window = None if latest.frame.roll else screen_window(self.state.settings)
-        scale, position = scale_to_fit(trace, window)
+        scale, position = scale_to_fit(trace, shown_window(self.state.settings))
         self.state.set_many({f"{self._path}.units_per_div": scale, f"{self._path}.position_div": position})
 
     def show_result(self, result: AnalysisResult) -> None:

@@ -17,7 +17,7 @@ import weakref
 from collections import deque
 from collections.abc import Callable, Iterable, Iterator, Mapping
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 import numpy as np
 import shiboken6
@@ -162,6 +162,14 @@ class Viewport:
         )
 
 
+def tidy(value: float, step: float) -> float:
+    """``value`` on a grid of about ``step``, without digits that nobody chose."""
+    if not step > 0 or not math.isfinite(value):
+        return value
+    grid = 10.0 ** math.floor(math.log10(step) + 1e-9)
+    return float(f"{round(value / grid) * grid:.12g}")
+
+
 def tick_text(value: float, step: float, unit: str) -> str:
     """Label of an axis tick with as many digits as neighbouring ticks need to differ."""
     if abs(value) < 1e-6 * abs(step):
@@ -262,6 +270,17 @@ def trace_position(key: str, settings: ScopeSettings) -> float:
     return settings.references[int(key[3:]) - 1].position_div
 
 
+def trace_label(key: str, settings: ScopeSettings) -> str:
+    """The name that the user gave to a trace, "" if there is none."""
+    if key in CHANNELS:
+        name = settings.channel(key).label
+    elif key.startswith("MATH"):
+        name = settings.math[int(key[4:]) - 1].label
+    else:
+        name = settings.references[int(key[3:]) - 1].label
+    return name.strip()
+
+
 def shown_keys(settings: ScopeSettings, references: Iterable[str] = ()) -> list[str]:
     """Traces the settings put on the screen, whether or not data exist for them yet."""
     keys = list(settings.enabled_channels)
@@ -304,12 +323,16 @@ def trace_items(
     scales: ScaleLookup,
     active: str,
     colors: theme.Theme,
+    keys: Iterable[str] | None = None,
 ) -> list[TraceItem]:
-    """The traces to draw, in drawing order: the active one last, i.e. on top."""
+    """The traces to draw, in drawing order: the active one last, i.e. on top.
+
+    ``keys`` are the ones that are switched on, if the caller knows them already.
+    """
     if result is None:
         return []
     items = []
-    for key in shown_keys(settings, instrument.references):
+    for key in shown_keys(settings, instrument.references) if keys is None else keys:
         trace = result.frame.traces.get(key)
         if trace is None or not len(trace.y) or not trace.dt > 0:
             continue
@@ -844,6 +867,16 @@ def draw_shape_as_vectors(
         painter.setBrush(Qt.BrushStyle.NoBrush)
 
 
+def draw_bar_as_vectors(
+    painter: QPainter, columns: np.ndarray, y: float, thickness: float, color: QColor, view: Viewport
+) -> None:
+    """What :meth:`Canvas.bar` draws, made of one rectangle per stretch of columns."""
+    y = min(view.bottom - 0.5 * thickness, max(view.top + 0.5 * thickness, y))
+    for run in finite_runs(np.where(columns, 0.0, np.nan)):
+        left, right = view.left + run.start, min(view.right, view.left + run.stop)
+        painter.fillRect(QRectF(left, y - 0.5 * thickness, right - left, thickness), color)
+
+
 # --------------------------------------------------------------------------------------
 # Graticule and other still parts
 # --------------------------------------------------------------------------------------
@@ -1012,11 +1045,16 @@ def draw_mask_limits(
     painter.restore()
 
 
+def chip_box(x: float, y: float, text: str, fonts: Fonts) -> QRectF:
+    """Area that :func:`draw_chip` covers."""
+    return QRectF(x, y, fonts.width(text) + 14, fonts.line + 6)
+
+
 def draw_chip(
     painter: QPainter, x: float, y: float, text: str, fonts: Fonts, ink: QColor, fill: QColor, border: QColor
 ) -> QRectF:
     """Small rounded label with its upper left corner at (x, y); returns the area it covers."""
-    box = QRectF(x, y, fonts.width(text) + 14, fonts.line + 6)
+    box = chip_box(x, y, text, fonts)
     painter.setRenderHint(QPainter.RenderHint.Antialiasing)
     painter.setPen(QPen(border, 1))
     painter.setBrush(fill)
@@ -1142,10 +1180,29 @@ class Phosphor(QObject):
         self._thread: threading.Thread | None = None
         self._images: list[QImage] = []
         self._cache = ExtremeCache()
+        self._last_number: int | None = None
+        self._maps_lock = threading.Lock()  # held while the maps are written or read
+        self._maps: dict[str, PersistenceMap] = {}
+        self._mapped: PhosphorSetup | None = None  # what the maps were made for
 
     @property
     def images(self) -> list[QImage]:
         return self._images
+
+    def images_in(self, colors: Mapping[str, str], dark: bool) -> list[QImage]:
+        """The present pictures for another theme, given by its trace colours and whether its screen is dark.
+
+        Like :attr:`images` this is empty until something has been collected.
+        """
+        with self._maps_lock:
+            setup = self._setup
+            if setup is None or not self._images or self._mapped is None:
+                return []
+            if self._mapped.geometry() != setup.geometry():
+                return []  # the maps still show what was wanted before
+            traces = tuple((key, *place, colors.get(key, color)) for key, *place, color in setup.traces)
+            setup = replace(setup, traces=traces, dark=dark)
+            return [self._picture(one, key, setup) for key, one in self._maps.items() if one.traces]
 
     @property
     def active(self) -> bool:
@@ -1159,17 +1216,22 @@ class Phosphor(QObject):
             if setup is None or self._setup is None or setup.geometry() != self._setup.geometry():
                 self._waiting.clear()
                 self._images = []
+                self._last_number = None
             self._setup, self._fading = setup, fading
             if setup is not None and self._thread is None:
                 self._thread = threading.Thread(target=self._work, name="phosphor", daemon=True)
                 self._thread.start()
             self._wake.notify()
 
-    def feed(self, traces: Mapping[str, Trace]) -> None:
+    def feed(self, traces: Mapping[str, Trace], number: int | None = None) -> None:
+        """Add a record.  One that comes again with the same ``number`` is not drawn twice in one picture."""
         with self._wake:
-            if self._setup is not None:
-                self._waiting.append(traces)
-                self._wake.notify()
+            if self._setup is None or (number is not None and number == self._last_number):
+                return
+            if number is not None:
+                self._last_number = number
+            self._waiting.append(traces)
+            self._wake.notify()
 
     def close(self) -> None:
         """Switch off and wait for the thread."""
@@ -1181,7 +1243,6 @@ class Phosphor(QObject):
     # -- worker thread -----------------------------------------------------------------
 
     def _work(self) -> None:
-        maps: dict[str, PersistenceMap] = {}
         setup: PhosphorSetup | None = None
         last = time.perf_counter()
         bright = False  # something is left to fade
@@ -1190,24 +1251,26 @@ class Phosphor(QObject):
                 if not self._waiting and setup is self._setup:
                     self._wake.wait(self.INTERVAL if self._fading and bright else None)
                 if self._setup is None:
-                    self._thread = None
+                    self._thread, self._maps, self._mapped = None, {}, None
                     return
-                if setup is None or setup.geometry() != self._setup.geometry():
-                    maps = self._new_maps(self._setup)
-                setup, fading = self._setup, self._fading
+                before, setup, fading = setup, self._setup, self._fading
                 records = list(self._waiting)
                 self._waiting.clear()
             started = time.perf_counter()
-            for one in maps.values():
-                one.time_constant = math.inf if setup.infinite else setup.seconds
-                if fading:
-                    one.decay(started - last)
-            last = started
-            for traces in reversed(records):  # the newest first; what does not fit in time is lost
-                self._add(maps, setup, traces)
-                if time.perf_counter() - started > self.BUDGET * self.INTERVAL:
-                    break
-            images = [self._picture(one, key, setup) for key, one in maps.items() if one.traces]
+            with self._maps_lock:
+                if before is None or before.geometry() != setup.geometry():
+                    self._maps = self._new_maps(setup)
+                self._mapped, maps = setup, self._maps
+                for one in maps.values():
+                    one.time_constant = math.inf if setup.infinite else setup.seconds
+                    if fading:
+                        one.decay(started - last)
+                last = started
+                for traces in reversed(records):  # the newest first; what does not fit in time is lost
+                    self._add(maps, setup, traces)
+                    if time.perf_counter() - started > self.BUDGET * self.INTERVAL:
+                        break
+                images = [self._picture(one, key, setup) for key, one in maps.items() if one.traces]
             bright = bool(images)
             with self._wake:
                 if self._setup is not setup and (

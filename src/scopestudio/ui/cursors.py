@@ -19,13 +19,14 @@ import numpy as np
 from PySide6.QtCore import QPointF, QRectF, Qt
 from PySide6.QtGui import QColor, QPainter, QPen
 
-from scopestudio.core.types import CursorSettings, Interpolation, Trace
+from scopestudio.core.types import CursorSettings, Interpolation, ScopeSettings, Trace
 from scopestudio.core.units import format_si
 from scopestudio.dsp.interpolation import linear_resample, sinc_resample
 from scopestudio.dsp.measurements import edges, levels
 from scopestudio.trigger.engine import level_50_percent
 from scopestudio.ui import theme
-from scopestudio.ui.scope_items import Fonts, TraceItem, Viewport, faded
+from scopestudio.ui.docks.common import shown_window
+from scopestudio.ui.scope_items import Fonts, TraceItem, Viewport, faded, tidy
 
 TIME_CURSORS, LEVEL_CURSORS = ("t1", "t2"), ("y1", "y2")
 MODES = {"off": "Off", "time": "Time", "voltage": "Level", "both": "Time and level", "track": "Track"}
@@ -38,6 +39,16 @@ def visible_cursors(mode: str) -> tuple[str, ...]:
         "voltage": LEVEL_CURSORS,
         "both": TIME_CURSORS + LEVEL_CURSORS,
     }.get(mode, ())
+
+
+def standard_times(settings: ScopeSettings) -> dict[str, float]:
+    """Settings that put the time cursors at a quarter and three quarters of the screen as it is now."""
+    t0, t1 = shown_window(settings)
+    step = (t1 - t0) / 1000
+    return {
+        "cursors.t1": tidy(0.75 * t0 + 0.25 * t1, step),
+        "cursors.t2": tidy(0.25 * t0 + 0.75 * t1, step),
+    }
 
 
 # --------------------------------------------------------------------------------------
@@ -184,30 +195,33 @@ def draw_cursors(
         painter.setPen(pen)
         start = QPointF(at, view.top) if upright else QPointF(view.left, at)
         painter.drawLine(start, QPointF(at, view.bottom) if upright else QPointF(view.right, at))
-        _draw_name(painter, view, name, at, upright, fonts, color)
+        _draw_name(painter, view, name, at, fonts, color)
         if cursors.mode == "track" and source is not None:
             _draw_cross(painter, view, source, getattr(cursors, name), interpolation, colors)
     painter.restore()
 
 
-def _draw_name(
-    painter: QPainter, view: Viewport, name: str, at: float, upright: bool, fonts: Fonts, color: QColor
-) -> None:
-    text = name[1]
-    size = QRectF(0, 0, fonts.width(text, bold=True) + 8, fonts.line + 1)
-    if upright:
-        size.moveCenter(QPointF(at, view.bottom - size.height() / 2 - 7))
-        size.moveLeft(min(max(size.left(), view.left + 1), view.right - size.width() - 1))
+def name_box(view: Viewport, name: str, at: float, fonts: Fonts) -> QRectF:
+    """Place of the small tag with the number of a cursor whose line is at pixel ``at``."""
+    box = QRectF(0, 0, fonts.width(name[1], bold=True) + 8, fonts.line + 1)
+    if name in TIME_CURSORS:
+        box.moveCenter(QPointF(at, view.bottom - box.height() / 2 - 7))
+        box.moveLeft(min(max(box.left(), view.left + 1), view.right - box.width() - 1))
     else:
-        size.moveCenter(QPointF(view.left + size.width() / 2 + 8, at))
-        size.moveTop(min(max(size.top(), view.top + 1), view.bottom - size.height() - 1))
+        box.moveCenter(QPointF(view.left + box.width() / 2 + 8, at))
+        box.moveTop(min(max(box.top(), view.top + 1), view.bottom - box.height() - 1))
+    return box
+
+
+def _draw_name(painter: QPainter, view: Viewport, name: str, at: float, fonts: Fonts, color: QColor) -> None:
+    box = name_box(view, name, at, fonts)
     painter.setRenderHint(QPainter.RenderHint.Antialiasing)
     painter.setPen(Qt.PenStyle.NoPen)
     painter.setBrush(color)
-    painter.drawRoundedRect(size, 3, 3)
+    painter.drawRoundedRect(box, 3, 3)
     painter.setPen(theme.ink_on(color))
     painter.setFont(fonts.bold)
-    painter.drawText(size, Qt.AlignmentFlag.AlignCenter, text)
+    painter.drawText(box, Qt.AlignmentFlag.AlignCenter, name[1])
     painter.setBrush(Qt.BrushStyle.NoBrush)
 
 

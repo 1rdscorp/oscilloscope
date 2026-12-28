@@ -77,7 +77,9 @@ from scopestudio.device.transport import (
 logger = logging.getLogger(__name__)
 
 REENUMERATION_TIMEOUT = 15.0  # s; the firmware itself needs about 1.6 s
-DRIVER_GRACE = 10.0  # s that Windows gets to bind the driver to the new USB ID
+#: s that Windows gets to bind the driver to the new USB ID after an upload.  It does so in a moment, except for the
+#: first time on a PC or on another port: then it takes up to a minute.
+DRIVER_GRACE = 60.0
 _MOVED_GRACE = 5.0  # s before a scope at another location is accepted as the uploaded one
 _COMMAND_ATTEMPTS = 3
 _EEPROM_TIMEOUT_MS = 2000

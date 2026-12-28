@@ -3,10 +3,10 @@
 .SYNOPSIS
   Builds the program folder, the installer and the portable ZIP on Windows.
 .DESCRIPTION
-  Needs Python 3.12 or 3.13 on PATH and, for the installer, Inno Setup 6.  Output goes to dist\out.
+  Needs 64-bit Python 3.13 on PATH and, for the installer, Inno Setup 6.  Output goes to dist\out.
   CI runs this same script.
 .PARAMETER SkipDependencies
-  Do not run pip; use the packages that are installed.
+  Do not run pip; use the packages that are installed.  Not for a release: their versions are not checked.
 #>
 [CmdletBinding()]
 param([switch]$SkipDependencies)
@@ -21,8 +21,11 @@ function Invoke-Checked([scriptblock]$Command) {
 }
 
 if (-not $SkipDependencies) {
-    # Qt 6.12 is the last series that supports Windows 10.
-    Invoke-Checked { python -m pip install . 'pyinstaller==6.22.3' 'PySide6-Essentials==6.12.*' }
+    $python = python -c "import platform; print(platform.python_version(), platform.machine())"
+    if ($python -notlike '3.13.* AMD64') { throw "This build needs 64-bit Python 3.13, but PATH has Python $python." }
+    # Exactly the files that are listed there, checked by SHA-256. packaging\lock_requirements.py updates the list.
+    Invoke-Checked { python -m pip install --require-hashes --only-binary=:all: -r packaging\requirements-windows.txt }
+    Invoke-Checked { python -m pip install --no-index --no-deps --no-build-isolation . }
 }
 
 # Official libusb release, pinned by hash.

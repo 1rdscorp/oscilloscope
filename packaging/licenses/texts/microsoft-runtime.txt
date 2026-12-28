@@ -1,0 +1,12 @@
+Microsoft C and C++ run-time libraries
+
+The files vcruntime140*.dll, msvcp140*.dll, ucrtbase.dll and api-ms-win-*.dll belong to the Microsoft Visual C++
+run-time and to the Universal C Runtime of Windows. They were not changed.
+
+Copyright (C) Microsoft Corporation. All rights reserved.
+
+They are distributed as "Distributable Code" under the licence terms of Microsoft Visual Studio, see
+https://visualstudio.microsoft.com/license-terms/
+
+For the GNU General Public License they are "System Libraries": the source code of this program does not include them,
+and the program also runs with the copies that belong to Windows.

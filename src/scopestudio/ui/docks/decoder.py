@@ -376,6 +376,11 @@ def trigger_changes(decoder: DecoderSettings, event: Annotation) -> dict[str, An
     }
 
 
+def _same_bus(a: DecoderSettings, b: DecoderSettings) -> bool:
+    """Two decoders of one protocol on different channels must not be taken for each other."""
+    return (a.protocol, a.sources) == (b.protocol, b.sources)
+
+
 # --------------------------------------------------------------------------------------
 # Wiring
 # --------------------------------------------------------------------------------------
@@ -607,6 +612,11 @@ class DecoderPanel(SidebarPanel):
 
     @property
     def current(self) -> DecoderSettings | None:
+        """The selected decoder, None if there is none.
+
+        Scripts, remote commands and undo change the list on other threads, so it may be gone the next time.
+        Methods ask once and go on with the answer.
+        """
         decoders = self.state.settings.decoders
         return decoders[self._index] if 0 <= self._index < len(decoders) else None
 
@@ -615,7 +625,8 @@ class DecoderPanel(SidebarPanel):
             self.state.set(f"decoders.{self._index}.{name}", value)
 
     def _set_option(self, key: str, value: Any) -> None:
-        self._set("options", {**self.current.options, key: value})
+        if (decoder := self.current) is not None:
+            self._set("options", {**decoder.options, key: value})
 
     def _set_protocol(self, protocol: str) -> None:
         prefix = f"decoders.{self._index}"
@@ -637,15 +648,15 @@ class DecoderPanel(SidebarPanel):
         self._replace([*self.state.settings.copy().decoders, new], select=len(self.state.settings.decoders))
 
     def duplicate(self) -> None:
-        decoders = self.state.settings.copy().decoders
-        copies = self.state.settings.copy().decoders
-        if self.current is not None:
+        settings = self.state.settings
+        decoders, copies = settings.copy().decoders, settings.copy().decoders
+        if self._index < len(decoders):
             decoders.insert(self._index + 1, copies[self._index])
             self._replace(decoders, select=self._index + 1)
 
     def remove(self) -> None:
         decoders = self.state.settings.copy().decoders
-        if self.current is not None:
+        if self._index < len(decoders):
             del decoders[self._index]
             self._replace(decoders, select=min(self._index, max(0, len(decoders) - 1)))
 
@@ -696,9 +707,9 @@ class DecoderPanel(SidebarPanel):
             self._show_decoder()
 
     def _item_toggled(self, item: QTreeWidgetItem, column: int) -> None:
-        row = self.list.indexOfTopLevelItem(item)
+        row, decoders = self.list.indexOfTopLevelItem(item), self.state.settings.decoders
         on = item.checkState(0) == Qt.CheckState.Checked
-        if column == 0 and self.state.settings.decoders[row].enabled != on:
+        if column == 0 and row < len(decoders) and decoders[row].enabled != on:
             self.state.set(f"decoders.{row}.enabled", on)
 
     # -- form --------------------------------------------------------------------------
@@ -706,9 +717,12 @@ class DecoderPanel(SidebarPanel):
     def _show_decoder(self) -> None:
         decoder = self.current
         cls = REGISTRY.get(decoder.protocol) if decoder else None
+        # What is still being prepared belongs to another decoder, or to other settings of this one.
+        self._digester.cancel()
+        self._line_meter.cancel()
         if decoder is None or cls is None:
             self._protocol = ""
-            self.model.show((), [], {})
+            self._clear_table()
             if decoder is not None:
                 self._set_status("error", check_decoder(decoder, CHANNELS))
             return
@@ -726,7 +740,7 @@ class DecoderPanel(SidebarPanel):
             self.label.setText(decoder.label)
         self.label.setPlaceholderText(cls.name)
         self.option_form.set_values({o.key: o.default for o in cls.options} | decoder.options)
-        self._show_wiring()
+        self._show_wiring(decoder)
         self._refresh.flush()
 
     def _build_lines(self, cls: type[Decoder]) -> None:
@@ -746,22 +760,23 @@ class DecoderPanel(SidebarPanel):
             self.wiring.add(line.label.split(" (")[0], box)
             self._line_boxes[line.key] = box
 
-    def _wired(self) -> dict[str, str]:
+    def _wired(self, decoder: DecoderSettings) -> dict[str, str]:
         """Channel of every line, also when the assignment is left to the decoder."""
-        decoder = self.current
         used = {k: v for k, v in decoder.sources.items() if v}
         return used or assign_sources(decoder.protocol, self.state.settings.enabled_channels or CHANNELS)
 
     def _wire(self, line: str, channel: str) -> None:
-        self._set("sources", {**self._wired(), line: channel})
+        if (decoder := self.current) is not None:
+            self._set("sources", {**self._wired(decoder), line: channel})
 
-    def _show_wiring(self) -> None:
-        wired = self._wired()
+    def _show_wiring(self, decoder: DecoderSettings) -> None:
+        wired = self._wired(decoder)
         for key, box in self._line_boxes.items():
             box.set_data(wired.get(key, ""))
-        self._fill_thresholds([name for name in dict.fromkeys(wired.values()) if name])
+        self._fill_thresholds(decoder)
 
-    def _fill_thresholds(self, channels: Sequence[str]) -> None:
+    def _fill_thresholds(self, decoder: DecoderSettings) -> None:
+        channels = [name for name in dict.fromkeys(self._wired(decoder).values()) if name]
         for name in [n for n in self._threshold_fields if n not in channels]:
             self.wiring.form.removeRow(self._threshold_fields.pop(name))
         for name in channels:
@@ -772,12 +787,13 @@ class DecoderPanel(SidebarPanel):
                 self._threshold_fields[name] = field
             trace = self._result.frame.traces.get(name) if self._result else None
             unit = trace.unit if trace is not None else "V"
-            level = self.current.thresholds.get(name)
+            level = decoder.thresholds.get(name)
             self._threshold_fields[name].show_state(level, self._levels.get(name, math.nan), unit)
 
     def _set_threshold(self, channel: str, level: float | None) -> None:
-        others = {k: v for k, v in self.current.thresholds.items() if k != channel}
-        self._set("thresholds", others if level is None else {**others, channel: level})
+        if (decoder := self.current) is not None:
+            others = {k: v for k, v in decoder.thresholds.items() if k != channel}
+            self._set("thresholds", others if level is None else {**others, channel: level})
 
     def _fill_kinds(self, cls: type[Decoder]) -> None:
         self._labels = {kind: kind_label(cls, kind) for kind in cls.trigger_events}
@@ -803,24 +819,24 @@ class DecoderPanel(SidebarPanel):
         events: Sequence[Annotation] = ()
         analysed = result.settings.decoders
         # Right after a change of the list, the newest result still belongs to the old one.
-        if self._index < len(analysed) and analysed[self._index].protocol == decoder.protocol:
+        if self._index < len(analysed) and _same_bus(analysed[self._index], decoder):
             events = result.annotations[self._index] if self._index < len(result.annotations) else ()
         self._digest_events(events)
-        channels = list(dict.fromkeys(self._wired().values()))
-        if not self._line_meter.busy:
-            self._line_meter.submit(
-                partial(
-                    _measure_line,
-                    dict(result.frame.traces),
-                    channels,
-                    dict(decoder.thresholds),
-                    bool(decoder.options.get("inverted", False)),
-                ),
-                self._show_levels,
-            )
+        channels = list(dict.fromkeys(self._wired(decoder).values()))
+        self._line_meter.submit(
+            partial(
+                _measure_line,
+                dict(result.frame.traces),
+                channels,
+                dict(decoder.thresholds),
+                bool(decoder.options.get("inverted", False)),
+            ),
+            self._show_levels,
+        )
 
     def _digest_events(self, events: Sequence[Annotation]) -> None:
         if len(events) <= _SYNC_LIMIT:
+            self._digester.cancel()  # it may still be busy with an older, longer list
             self._show_digest(Digest.of(events, self._filter, self._labels))
         else:
             self._digester.submit(partial(Digest.of, events, self._filter, self._labels), self._show_digest)
@@ -841,29 +857,38 @@ class DecoderPanel(SidebarPanel):
         self.list.blockSignals(False)
 
     def _show_digest(self, digest: Digest) -> None:
+        decoder = self.current
+        if decoder is None:  # removed in the meantime
+            self._clear_table()
+            return
         self._digest = digest
-        source = self._source_trace()
+        source = self._source_trace(decoder)
         self.model.show(
             digest.events,
             digest.rows,
             self._labels,
             step=0.1 * source.dt if source else 0.0,
-            single_line=len(self._wired()) < 2,
+            single_line=len(self._wired(decoder)) < 2,
         )
         self._show_status()
         self._selection_changed()
 
+    def _clear_table(self) -> None:
+        self._digest = Digest((), [])
+        self.model.show((), [], {})
+        self._selection_changed()
+
     def _show_levels(self, measured: tuple[dict[str, float], float]) -> None:
         self._levels, self._estimated_baud = measured
-        if self.current is not None:
-            self._fill_thresholds([name for name in dict.fromkeys(self._wired().values()) if name])
+        if (decoder := self.current) is not None:
+            self._fill_thresholds(decoder)
             self._show_status()
 
-    def _source_trace(self) -> Trace | None:
+    def _source_trace(self, decoder: DecoderSettings) -> Trace | None:
         """Trace on the decoder's first line."""
-        if self._result is None or self.current is None:
+        if self._result is None:
             return None
-        return self._result.frame.traces.get(next(iter(self._wired().values()), ""))
+        return self._result.frame.traces.get(next(iter(self._wired(decoder).values()), ""))
 
     def _measured_rate(self) -> str:
         if self._digest.rate:
@@ -922,7 +947,7 @@ class DecoderPanel(SidebarPanel):
         parts = [f"{digest.count:,} events", f"{digest.errors:,} errors" if digest.errors else "no errors"]
         if rate:
             parts.append(rate)
-        trace = self._source_trace()
+        trace = self._source_trace(decoder)
         if trace is not None and trace.duration > 0 and decoder.protocol not in _NO_BUS_LOAD:
             parts.append(f"line busy {min(100.0, 100 * digest.busy_s / trace.duration):.0f} %")
         if len(digest.rows) != digest.count:
@@ -960,8 +985,8 @@ class DecoderPanel(SidebarPanel):
             self.jump_to(current.row())
 
     def _selection_changed(self) -> None:
-        event = self.selected_event()
-        usable = event is not None and self.current is not None and bool(trigger_changes(self.current, event))
+        event, decoder = self.selected_event(), self.current
+        usable = event is not None and decoder is not None and bool(trigger_changes(decoder, event))
         self.trigger_button.setEnabled(usable)
         if event is None:
             text = "Select an event in the table first"
@@ -998,8 +1023,10 @@ class DecoderPanel(SidebarPanel):
 
     def export(self) -> None:
         """Save what the table shows."""
-        events = self.model.shown_events
-        name = self.current.label or REGISTRY[self._protocol].name
+        events, decoder = self.model.shown_events, self.current
+        if decoder is None or not events:
+            return
+        name = decoder.label or REGISTRY[decoder.protocol].name
         target = ask_save_path(
             self.state, self, "Export events", f"{paths.safe_filename(name)} events.csv", "CSV text (*.csv)"
         )

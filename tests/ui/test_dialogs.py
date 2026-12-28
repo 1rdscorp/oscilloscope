@@ -39,11 +39,12 @@ from scopestudio.io.exporters import EXPORTERS
 from scopestudio.io.importers import load_any
 from scopestudio.io.presets import PresetStore
 from scopestudio.ui import theme
+from scopestudio.ui.connector import Connector
 from scopestudio.ui.dialogs import device as device_module
 from scopestudio.ui.dialogs import help as help_module
 from scopestudio.ui.dialogs.about import AboutDialog
 from scopestudio.ui.dialogs.calibration import CalibrationWizard, read_inputs
-from scopestudio.ui.dialogs.device import DeviceDialog, connect_device, report_text
+from scopestudio.ui.dialogs.device import DeviceDialog, report_text
 from scopestudio.ui.dialogs.export import ExportDialog
 from scopestudio.ui.dialogs.help import Dialog, HelpWindow, Notice, find_document, show_help, slug
 from scopestudio.ui.dialogs.preferences import (
@@ -396,8 +397,8 @@ def test_connect_replug_details_and_disconnect(state, show, qtbot, bus):
 
     dialog.show_page("devices")
     qtbot.mouseClick(dialog.disconnect_button, LEFT)
-    qtbot.waitUntil(lambda: instrument.device is None and not dialog.busy, timeout=5000)
-    assert "Not connected" in page.current.text()
+    qtbot.waitUntil(lambda: "Not connected" in page.current.text(), timeout=5000)
+    assert instrument.device is None and not dialog.busy
 
 
 def test_firmware_is_loaded_on_connecting(bare, show, qtbot):
@@ -411,8 +412,7 @@ def test_firmware_is_loaded_on_connecting(bare, show, qtbot):
     assert bare.instrument.device_info.serial == "BBB"
 
 
-def test_connection_errors_and_missing_driver(bare, show, qtbot, bus, monkeypatch):
-    monkeypatch.setattr(device_module, "_RACE_SECONDS", 0.3)
+def test_connection_errors_and_missing_driver(bare, show, qtbot, bus):
     scope = bus.add_device(state=FirmwareState.READY, serial="CCC")
     scope.open_fault = UsbFault.NO_DRIVER
     dialog = show(DeviceDialog(bare, backend=bus, platform="win32"))
@@ -439,11 +439,10 @@ def test_the_window_that_connects_by_itself_is_no_conflict(bare, qtbot, bus):
     """The main window may open a plugged-in scope at the same moment as the user."""
     bus.add_device(state=FirmwareState.READY, serial="DDD")
     found = device_module.find_devices(backend=bus)[0]
-    done, failed = [], []
-    for _ in range(2):
-        connect_device(bare, found, done.append, failed.append, backend=bus)
-    qtbot.waitUntil(lambda: len(done) + len(failed) == 2, timeout=8000)
-    assert not failed and {info.serial for info in done} == {"DDD"}
+    connector = Connector(bare, backend=bus)
+    assert connector.connect(found) and connector.connect(found)
+    qtbot.waitUntil(lambda: not connector.busy, timeout=8000)
+    assert connector.failure is None and bare.instrument.device_info.serial == "DDD"
 
 
 def test_slow_usb_port_is_reported(bare, show, qtbot, bus):

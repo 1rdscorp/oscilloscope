@@ -1452,6 +1452,9 @@ The limits of the scope itself are in the chapters [Safety](#safety), [Running a
 The program was developed without access to a physical 6022BE. The driver was checked against the source code of the
 firmware and against two software models of the chip that were written independently of each other.
 
+**Confirmed on one real 6022BE**, by its owner in December 2026 with version 1.0.3: the scope connects on Windows, the firmware
+starts, and *Auto set* shows the 1 kHz test signal correctly. Versions before 1.0.3 could not connect to it.
+
 **Tested automatically**, on virtual machines with Windows Server 2022 and Windows Server 2025 (build 26100, the same
 generation as Windows 11 24H2): the installation, the installation and removal of the driver package, the self-test of the
 installed program with its demo device, and the removal of the program. On Windows Server 2022 also that Windows
@@ -1459,7 +1462,7 @@ chooses WinUSB for all USB IDs, with stand-in devices that have nothing of a sco
 
 **Not proven**:
 
-- that the program works with a physical scope at all: connecting, loading the firmware, measuring,
+- that it works with every 6022BE, and with a 6022BL or DSO-2020 at all,
 - that Windows PCs receive 24 MB per second without gaps, for hours,
 - the accuracy of voltage and time on a real scope,
 - Windows 10 and Windows 11 as they are installed on PCs, and Windows for ARM,

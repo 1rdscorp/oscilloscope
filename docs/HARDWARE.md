@@ -2,7 +2,7 @@
 
 For developers. This page collects what the driver in `src/scopestudio/device` relies on. Every fact comes from public
 source code or documents and was checked against them; a few were computed from the firmware image. **No real scope was
-available.** What still has to be confirmed on hardware is listed under [Open questions](#open-questions).
+available.** Since then one user has confirmed that a 6022BE connects and shows its test signal with version 1.0.3. What still has to be confirmed on hardware is listed under [Open questions](#open-questions).
 
 Sources, with the short names used below:
 

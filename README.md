@@ -9,9 +9,9 @@ measurements, spectrum, recording and automation to this simple two-channel fron
 It is free software (GPL-3.0-or-later). No scope at hand? The [demo mode](#demo-mode) simulates one, with 46 example
 signals. The program was built from the specification in [PROMPT.md](PROMPT.md), which you can use to rebuild or extend it.
 
-> **Status.** The program was developed without access to a physical scope. The driver is tested against the source code
-> of the firmware and two independent software models of the chip, but not on real hardware. The installer is tested on
-> Windows Server, not on Windows 10 or 11.
+> **Status.** Version 1.0.3 works with a first real Hantek 6022BE: its owner reports that it connects and shows the test
+> signal correctly. Earlier versions could not connect to it. Everything else is tested only against software models of the
+> scope, and the automatic tests of the installer run on Windows Server.
 > See [What has not been verified](#what-has-not-been-verified). Reports from real scopes are welcome.
 
 **Contents:** [Features](#features) · [Install](#install) · [First measurement](#first-measurement-in-five-minutes) ·
@@ -143,7 +143,9 @@ stand-in devices that have only the ID.
 
 **Not verified:**
 
-* Anything with a physical scope: connection, firmware upload, accuracy of voltage and time
+* More than one real scope. One 6022BE connects and shows its 1 kHz test signal correctly (user report, December 2026).
+  The 6022BL and the DSO-2020 have not been tried
+* Accuracy of voltage and time on a real scope
 * Gap-free streaming at 24 MB/s on real Windows PCs, over hours
 * Windows 10 and Windows 11 as they are installed on PCs, and Windows for ARM
 * The first driver installation on many different PCs

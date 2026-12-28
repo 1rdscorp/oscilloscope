@@ -198,6 +198,9 @@ class UsbTransport(abc.ABC):
 class UsbBackend(abc.ABC):
     """Finds and opens devices, and owns the clock (the emulator's time is virtual)."""
 
+    #: A device is not listed at all until the system has given it a driver.  So it is with libusb on Windows.
+    hides_driverless = False
+
     @abc.abstractmethod
     def list_devices(self, ids: Collection[tuple[int, int]] = SCOPE_IDS) -> list[UsbDeviceEntry]:
         """Attached devices whose (VID, PID) is in ``ids``.  Each one is opened briefly to
@@ -247,6 +250,7 @@ class LibUsbBackend(UsbBackend):
     def __init__(self, usb1: Any = None) -> None:
         """``usb1`` replaces the python-libusb1 module in tests."""
         self._usb1 = usb1
+        self.hides_driverless = sys.platform == "win32"
         self._lock = threading.RLock()
         self._context: Any = None
         self._transports: list[LibUsbTransport] = []

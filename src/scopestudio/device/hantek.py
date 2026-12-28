@@ -31,6 +31,7 @@ from scopestudio.device.base import (
     Capabilities,
     DeviceConfig,
     DeviceDisconnected,
+    DeviceDriverMissing,
     DeviceError,
     DeviceInfo,
     DeviceNotFound,
@@ -65,6 +66,7 @@ from scopestudio.device.protocol import (
 )
 from scopestudio.device.transport import (
     UNPLUGGED_HINT,
+    DeviceInUse,
     UsbBackend,
     UsbDeviceEntry,
     UsbFault,
@@ -82,6 +84,9 @@ REENUMERATION_TIMEOUT = 15.0  # s; the firmware itself needs about 1.6 s
 DRIVER_GRACE = 60.0
 _MOVED_GRACE = 5.0  # s before a scope at another location is accepted as the uploaded one
 _COMMAND_ATTEMPTS = 3
+_PASSING_FAULTS = frozenset({UsbFault.TIMEOUT, UsbFault.STALL, UsbFault.IO})  # worth another attempt
+_RETRY_PAUSE = 0.02  # s
+_OPEN_GRACE = 3.0  # s in which Windows may still be busy with a scope that has just got its firmware
 _EEPROM_TIMEOUT_MS = 2000
 _EEPROM_RUN = 16  # bytes per write request; each byte takes the scope about 10 ms
 _SILENCE_TIMEOUT = 1.0  # s without data (at least) until a stream is restarted
@@ -90,6 +95,8 @@ _LOGGED_RESTARTS = 10  # per stream, a bad cable could fill the log
 _BACKLOG_LIMIT = 64 * 1024 * 1024  # bytes waiting for the data callback
 _FULL_SPEED_LIMIT = 800e3  # bytes/s through a USB 1.1 port or hub
 _CALLBACK_TIMEOUT = 10.0  # s that stop() waits for a data callback to return
+#: Bytes per request.  Large blocks are fast; one USB packet each is what every chip has to manage.
+_UPLOAD_BLOCKS = (1023, 64)
 _MAX_UPLOADS = 3  # of the firmware, if the scope does not start it
 _START_GRACE = 3.0  # s after an upload in which the scope has left the bus if the firmware runs
 _MAX_SHORT_READS = 64  # while waiting for a stream to start
@@ -266,7 +273,18 @@ class _Stream:
     def start(self) -> None:
         """Start sampling; errors of the first start are raised here."""
         try:
-            self._arm()
+            for attempt in range(1, _MAX_RESTARTS + 1):
+                try:
+                    self._arm()
+                    break
+                except UsbIoError as exc:
+                    if attempt == _MAX_RESTARTS:
+                        raise
+                    logger.info("starting to sample again: %s", exc)
+                    self._transport.stop_bulk()
+                    if exc.fault is UsbFault.STALL:
+                        self._transport.clear_halt()
+                    self._device.backend.sleep(_RETRY_PAUSE)
         except BaseException:
             self.alive = False
             self._release()
@@ -543,14 +561,27 @@ class Hantek6022(ScopeDevice):
             model, state = self._identify(entry)
             if entry.fault is not None:
                 raise usb_error(entry.fault, "open the scope")
-            if state is not FirmwareState.READY:
+            loaded = state is not FirmwareState.READY
+            if loaded:
                 entry = self._load_firmware(entry, model)
             if wanted and entry.serial and entry.serial != wanted:
                 continue  # only now is it known that this is another scope
-            return self.backend.open(entry), model
+            return self._open_loaded(entry) if loaded else self.backend.open(entry), model
         if wanted:
             raise DeviceNotFound(f"The scope with serial number {wanted} is not connected.", UNPLUGGED_HINT)
         raise DeviceNotFound("No oscilloscope found.", UNPLUGGED_HINT)
+
+    def _open_loaded(self, entry: UsbDeviceEntry) -> UsbTransport:
+        """Open a scope that has just come back with its firmware."""
+        end = self.backend.now() + _OPEN_GRACE
+        while True:
+            try:
+                return self.backend.open(entry)
+            except (DeviceInUse, UsbIoError, DeviceDriverMissing, DeviceNotFound) as exc:
+                if self.backend.now() >= end:
+                    raise
+                logger.info("the scope cannot be opened yet: %s", exc)
+                self.backend.sleep(0.25)
 
     def _identify(self, entry: UsbDeviceEntry) -> tuple[ScopeModel, FirmwareState]:
         if entry.usb_id == BLANK_FX2_ID and self._blank_model is not None:
@@ -585,53 +616,109 @@ class Hantek6022(ScopeDevice):
             records = load_firmware(model)
         except (OSError, ValueError) as exc:
             raise DeviceError(f"The scope firmware cannot be used: {exc}", "Reinstall this program.") from exc
-        for _ in range(_MAX_UPLOADS):
+        problem = ""
+        for attempt in range(_MAX_UPLOADS):
             before = {e.location for e in self._running(self.backend.list_devices({model.running_id}))}
             logger.info("loading firmware into %s at %s", model.name, entry.location)
             transport = self.backend.open(entry)
             try:
-                self._upload(transport, upload_plan(records))
+                problem = self._upload(
+                    transport, records, _UPLOAD_BLOCKS if attempt == 0 else _UPLOAD_BLOCKS[-1:]
+                )
             finally:
                 transport.close()
-            entry = self._wait_for_firmware(entry, model, before)
+            try:
+                entry = self._wait_for_firmware(entry, model, before)
+            except DeviceNotFound as exc:
+                if problem:
+                    raise DeviceNotFound(str(exc), f"{exc.hint} Check of the upload: {problem}.") from exc
+                raise
             if self._identify(entry)[1] is FirmwareState.READY:
+                if problem:
+                    logger.warning("the firmware runs, although the check of the upload failed: %s", problem)
                 return entry
             logger.warning("the scope at %s is without firmware again", entry.location)
+        if problem:
+            raise DeviceError(
+                "The scope does not start its firmware.",
+                "Unplug it, wait a few seconds and plug it into another port of the computer, not a hub. If "
+                f"this happens every time, please report this line: {problem}.",
+            )
         raise DeviceError(
             "The scope does not start its firmware.",
             "Unplug it, wait a few seconds and plug it in again. If this happens every time, use another "
             "USB port or cable.",
         )
 
-    @staticmethod
-    def _upload(transport: UsbTransport, plan: Sequence[tuple[int, bytes]]) -> None:
+    def _upload(
+        self, transport: UsbTransport, records: Sequence[tuple[int, bytes]], blocks: Sequence[int]
+    ) -> str:
+        """Load and start a firmware.  Returns what was wrong when it was read back, "" if nothing.
+
+        The check repairs a faulty transfer, but it does not decide: whether the firmware works shows when
+        the scope comes back with the IDs and the version of it.
+
+        The chip reads its memory from even addresses only and takes an odd one for the even one below
+        (EZ-USB Technical Reference Manual 001-13670, 2.3.11).  Writing works from any address.
+        """
+
         def write(address: int, data: bytes) -> None:
             for attempt in range(5):
                 try:
                     return transport.control_write(Request.MEMORY, address, data, timeout_ms=1000)
                 except UsbIoError as exc:
-                    if exc.fault is not UsbFault.TIMEOUT or attempt == 4:
+                    if exc.fault not in _PASSING_FAULTS or attempt == 4:
                         raise
+                    logger.debug("repeating a write of the firmware: %s", exc)
+                    self.backend.sleep(_RETRY_PAUSE)
 
-        hold, *segments, release = plan
-        write(*hold)
-        for _ in range(2):
-            for segment in segments:
-                write(*segment)
-            segments = [
-                (address, data)
-                for address, data in segments
-                if transport.control_read(Request.MEMORY, address, len(data), timeout_ms=1000) != data
+        def difference(address: int, data: bytes) -> str:
+            skip = address & 1
+            found = transport.control_read(Request.MEMORY, address - skip, len(data) + skip, timeout_ms=1000)[
+                skip:
             ]
-            if not segments:
+            if found == data:
+                return ""
+            at = next((i for i, (a, b) in enumerate(zip(data, found, strict=False)) if a != b), len(found))
+            return (
+                f"0x{address + at:04X}: sent {data[at : at + 8].hex(' ')}, read {found[at : at + 8].hex(' ') or 'nothing'}"
+                f" (block 0x{address:04X}, {len(found)} of {len(data)} bytes)"
+            )
+
+        readable = True
+        problem = ""
+        for size in blocks:
+            hold, *segments, _release = upload_plan(records, size)
+            write(*hold)
+            total = len(segments)
+            for _ in range(2):
+                for segment in segments:
+                    write(*segment)
+                if not readable:
+                    break
+                try:
+                    wrong = [(s, text) for s in segments if (text := difference(*s))]
+                except UsbIoError as exc:
+                    readable = False
+                    problem = f"cannot be read back ({exc.fault.value})"
+                    logger.warning("the firmware %s", problem)
+                    break
+                if not wrong:
+                    problem = ""
+                    break
+                problem = f"{len(wrong)} of {total} blocks differ, {wrong[0][1]}"
+                logger.warning("firmware check with blocks of %d bytes: %s", size, problem)
+                for _segment, text in wrong[1:6]:
+                    logger.warning("  %s", text)
+                segments = [segment for segment, _text in wrong]
+            if not problem:
                 break
-        else:
-            raise DeviceError("The firmware did not reach the scope intact.", UNPLUGGED_HINT)
         try:
-            transport.control_write(Request.MEMORY, CPUCS, release[1], timeout_ms=1000)
+            transport.control_write(Request.MEMORY, CPUCS, b"\x00", timeout_ms=1000)
         except DeviceError as exc:
             # The scope leaves the bus at once, often before it has acknowledged the request.
             logger.debug("expected error when the firmware starts: %s", exc)
+        return problem
 
     def _running(self, entries: list[UsbDeviceEntry]) -> list[UsbDeviceEntry]:
         return [e for e in entries if self._identify(e)[1] is FirmwareState.READY]
@@ -645,6 +732,8 @@ class Hantek6022(ScopeDevice):
         easily while it is being plugged in, or if it did not start the firmware.
         """
         start = self.backend.now()
+        limit = DRIVER_GRACE if self.backend.hides_driverless else REENUMERATION_TIMEOUT
+        logged: list[tuple[object, ...]] | None = None
         seen_since: float | None = None
         left = False
         ids = {model.running_id, model.loader_id, uploaded.usb_id}
@@ -652,6 +741,10 @@ class Hantek6022(ScopeDevice):
             entries = self.backend.list_devices(ids)
             running = self._running(entries)
             waited = self.backend.now() - start
+            seen = [(f"{e.vid:04X}:{e.pid:04X}", f"{e.bcd:04X}", e.location, e.fault) for e in entries]
+            if seen != logged:
+                logged = seen
+                logger.info("%.1f s after the upload on the bus: %s", waited, seen or "no scope")
             idle = next((e for e in entries if e.location == uploaded.location and e not in running), None)
             if idle is None:
                 left = True
@@ -669,7 +762,7 @@ class Hantek6022(ScopeDevice):
                 seen_since = waited if seen_since is None else seen_since
                 if waited - seen_since > DRIVER_GRACE:
                     raise usb_error(found.fault or UsbFault.IO, "open the scope")
-            elif waited > REENUMERATION_TIMEOUT:
+            elif waited > limit:
                 raise DeviceNotFound(
                     "The scope did not come back after its firmware was loaded.",
                     "Unplug it, wait a few seconds and plug it in again. If this happens every time, use "
@@ -686,14 +779,19 @@ class Hantek6022(ScopeDevice):
         return self._transport
 
     def _send(self, request: Request, value: int, data: bytes, timeout_ms: int = 500) -> None:
-        """Vendor request, repeated after a timeout because all of them are idempotent."""
+        """Vendor request, repeated after a fault because all of them are idempotent.
+
+        Windows reports every fault on the wire as a stall, so that one means little.
+        """
         transport = self._require_transport()
         for attempt in range(_COMMAND_ATTEMPTS):
             try:
                 return transport.control_write(request, value, data, timeout_ms)
             except UsbIoError as exc:
-                if exc.fault is not UsbFault.TIMEOUT or attempt == _COMMAND_ATTEMPTS - 1:
+                if exc.fault not in _PASSING_FAULTS or attempt == _COMMAND_ATTEMPTS - 1:
                     raise
+                logger.debug("repeating a request: %s", exc)
+                self.backend.sleep(_RETRY_PAUSE)
 
     def _switch(self, sampling: bool) -> None:
         """Start or stop sampling; the caller finds out what an error means."""

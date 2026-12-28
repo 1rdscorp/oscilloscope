@@ -167,6 +167,7 @@ class Fx2:
         if address + max(len(data), length) > 0x4000:
             raise Stall
         if reading:
+            address &= ~1  # the chip ignores the lowest bit when its RAM is read
             return bytes(self.ram[address : address + length])
         self.ram[address : address + len(data)] = data
         return b""

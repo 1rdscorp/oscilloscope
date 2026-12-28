@@ -200,7 +200,7 @@ def test_failed_request_is_not_a_lost_scope(backend):
     chip = backend.bus.add_device(state=READY)
     scope = open_device(backend=backend)
     for fault in (UsbFault.IO, UsbFault.STALL):
-        chip.fail_request(Request.CHANNELS, fault)
+        chip.fail_request(Request.CHANNELS, fault, times=3)
         with pytest.raises(UsbIoError):
             scope.configure(DeviceConfig())
         assert scope.connected
@@ -513,7 +513,7 @@ def test_failed_connection_releases_the_scope(instrument, backend, problem, monk
 def test_unsupported_calibration_frequency_does_not_prevent_connecting(instrument, backend):
     chip = backend.bus.add_device(state=READY)
     scope = open_device(backend=backend)
-    chip.fail_request(Request.CAL_FREQUENCY, UsbFault.IO)
+    chip.fail_request(Request.CAL_FREQUENCY, UsbFault.IO, times=3)
     instrument.connect(scope)
     assert instrument.device is scope
     (error,) = errors(instrument)

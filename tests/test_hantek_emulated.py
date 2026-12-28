@@ -491,17 +491,104 @@ def test_corrupted_upload_is_repaired(bus, scopes):
     assert device.state is READY
 
 
-def test_permanently_corrupted_upload_is_refused(bus):
+@pytest.mark.parametrize("answer", ["wrong", "stall"])
+def test_scope_whose_memory_cannot_be_checked_works(bus, scopes, caplog, answer):
+    """Report from the first real scope: the check failed.  Only the start of the firmware may decide."""
     device = bus.add_device()
-    device.corrupt_writes = 1000
+    device.memory_reads = answer
     scope = Hantek6022(backend=bus)
-    with pytest.raises(DeviceError, match="intact"):
+    scopes.append(scope)
+    with caplog.at_level("WARNING"):
         scope.open()
-    assert device.state is NONE
-    assert (0xE600, b"\x00") not in [(v, d) for _, v, d in device.requests], "bad code was started"
-    device.corrupt_writes = 0
+    assert device.state is READY
+    assert "although the check of the upload failed" in caplog.text
+
+
+def test_upload_falls_back_to_single_packets(bus, scopes):
+    device = bus.add_device()
+    device.large_writes_broken = True
+    scope = Hantek6022(backend=bus)
+    scopes.append(scope)
     scope.open()
-    scope.close()
+    assert device.state is READY
+
+
+def test_permanently_corrupted_upload_is_reported(bus):
+    device = bus.add_device()
+    device.corrupt_writes = 100_000
+    scope = Hantek6022(backend=bus)
+    with pytest.raises(DeviceNotFound) as caught:
+        scope.open()
+    assert "blocks differ" in caught.value.hint and "sent" in caught.value.hint
+
+
+def test_healthy_upload_passes_its_check(bus, scopes, caplog):
+    """The chip reads its RAM from even addresses only.  The first real scope was refused because of that."""
+    device = bus.add_device()
+    channel = bus.open(device.entry())
+    channel.control_write(Request.MEMORY, 0xE600, b"\x01")
+    channel.control_write(Request.MEMORY, 0x0100, b"\x01\x02\x03\x04")
+    assert channel.control_read(Request.MEMORY, 0x0101, 2) == b"\x01\x02", (
+        "the emulator must behave like the chip"
+    )
+    channel.close()
+    scope = Hantek6022(backend=bus)
+    scopes.append(scope)
+    with caplog.at_level("WARNING"):
+        scope.open()
+    assert device.state is READY and not caplog.records
+
+
+def test_windows_may_take_long_to_set_up_the_running_scope(bus, scopes):
+    """The first time on a PC the scope is not even listed until its driver is there."""
+    bus.hides_driverless = True
+    bus.add_device().driver_delay = 40.0
+    scope = Hantek6022(backend=bus)
+    scopes.append(scope)
+    scope.open()
+    assert scope.connected
+
+
+@pytest.mark.parametrize("fault", [UsbFault.TIMEOUT, UsbFault.STALL, UsbFault.IO])
+@pytest.mark.parametrize(
+    "request_", [Request.MEMORY, Request.GAIN_CH1, Request.COUPLING, Request.CAL_FREQUENCY]
+)
+def test_a_passing_fault_does_not_end_the_connection(bus, scopes, request_, fault):
+    device = bus.add_device()
+    device.fail_request(request_, fault, times=2)
+    scope = Hantek6022(backend=bus)
+    scopes.append(scope)
+    scope.open()
+    assert scope.connected
+
+
+def test_scope_that_cannot_be_opened_right_after_the_upload(bus, scopes, monkeypatch):
+    device = bus.add_device()
+    original, failures = bus.open, [1, 1, 1]
+
+    def busy(entry):
+        if device.state is READY and failures:
+            failures.pop()
+            raise usb_error(UsbFault.ACCESS, "open the scope")
+        return original(entry)
+
+    monkeypatch.setattr(bus, "open", busy)
+    scope = Hantek6022(backend=bus)
+    scopes.append(scope)
+    scope.open()
+    assert scope.connected and not failures
+
+
+def test_first_start_is_repeated(bus, scopes):
+    device = bus.add_device()
+    scope = Hantek6022(backend=bus)
+    scopes.append(scope)
+    scope.open()
+    device.fail_request(Request.START, UsbFault.STALL, times=4)  # more than one request is repeated
+    got = threading.Event()
+    scope.start(lambda *_a: got.set(), lambda error: None)
+    assert got.wait(5)
+    scope.stop()
 
 
 def test_emulated_scope_dies_with_a_wrong_image(bus):
@@ -1073,7 +1160,7 @@ def test_only_one_error_is_reported(running):
 def test_unplug_reported_as_a_general_failure(running):
     """WinUSB often says "general failure" first; the driver must check the bus."""
     scope, device = running
-    device.fail_request(Request.CHANNELS, UsbFault.IO)
+    device.fail_request(Request.CHANNELS, UsbFault.IO, times=hantek._COMMAND_ATTEMPTS)
     with pytest.raises(UsbIoError):
         scope.configure(DeviceConfig())
     original = device.control_write
@@ -1147,7 +1234,7 @@ def test_failing_restart_is_repeated(running):
     collector = Collector()
     scope.start(collector.on_data, collector.on_error)
     collector.wait_samples(1)
-    device.fail_request(Request.START, UsbFault.IO, times=2)
+    device.fail_request(Request.START, UsbFault.IO, times=2 * hantek._COMMAND_ATTEMPTS)
     device.stall_bulk()
     collector.wait(lambda: scope.statistics.restarts >= 3 or collector.errors)
     collector.wait_more(10_000)
@@ -1169,7 +1256,7 @@ def test_requests_are_repeated_after_a_timeout(running):
 def test_half_applied_configuration_is_repaired(running):
     """The scope already samples one channel when setting the rate fails."""
     scope, device = running
-    device.fail_request(Request.SAMPLE_RATE, UsbFault.STALL)
+    device.fail_request(Request.SAMPLE_RATE, UsbFault.STALL, times=hantek._COMMAND_ATTEMPTS)
     with pytest.raises(UsbIoError):
         scope.configure(DeviceConfig(2e6, ("CH1",)))
     assert device.channels == 1 and scope.config.channels == ("CH1", "CH2")
@@ -1184,7 +1271,7 @@ def test_half_applied_configuration_is_repaired(running):
 def test_start_failure_is_raised_and_leaves_nothing_behind(running):
     scope, device = running
     collector = Collector()
-    device.fail_request(Request.START, UsbFault.STALL)
+    device.fail_request(Request.START, UsbFault.STALL, times=hantek._COMMAND_ATTEMPTS * hantek._MAX_RESTARTS)
     with pytest.raises(UsbIoError):
         scope.start(collector.on_data, collector.on_error)
     assert not scope.streaming

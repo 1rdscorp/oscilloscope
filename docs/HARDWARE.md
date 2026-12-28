@@ -80,10 +80,14 @@ There is no Microsoft OS descriptor. Windows never binds WinUSB by itself, and *
 | Release | 0x40 | `A0` | 0xE600 | `00` |
 
 - The hex file has 6924 bytes in 283 records, addresses 0x0000 to 0x3FB7, no extended addresses. Check every checksum.
+- The RAM can be read back with `0xC0` / `A0`, but **only from even addresses**: the chip takes an odd one for the even one
+  below (EZ-USB Technical Reference Manual 001-13670, 2.3.11). Writing works from any address. Versions up to 1.0.2 read
+  from odd addresses as well and therefore most likely refused every real scope with "The firmware did not reach the scope
+  intact". Since 1.0.3 the check only repairs and reports; what counts is that the scope comes back with version 0x0210.
 - The last write may fail with an I/O error, because the device disappears. That is success.
 - The device leaves the bus for about 1.6 s (calculated from `RENUMERATE_UNCOND()`), then Windows enumerates it. On
-  first use, and on a port that is new to it, Windows also installs the driver for the second ID. The program allows it 60 s
-  (`DRIVER_GRACE`) before it reports a missing driver.
+  first use, and on a port that is new to it, Windows also installs the driver for the second ID. Until then libusb does not
+  list the scope at all. The program allows it 60 s (`DRIVER_GRACE`) before it reports a missing driver.
 - The firmware lives in RAM. After unplugging or sleep the scope is back at its first ID. It cannot be bricked this way.
 
 ## Vendor requests

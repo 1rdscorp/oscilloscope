@@ -328,6 +328,7 @@ class Instrument:
         # failed.  Windows does not find the returned scope as long as the old handle is open.
         self._close(device)
         self._emit("device", None)
+        reason = ""
         while not give_up.wait(self.RECONNECT_INTERVAL):
             try:
                 self._open(device)
@@ -336,7 +337,12 @@ class Instrument:
                         break
                     self._attach(device)
             except Exception as error:  # whatever it is, the next attempt may succeed
-                log.debug("still waiting for the device: %s", error)
+                log.log(
+                    logging.DEBUG if str(error) == reason else logging.WARNING,
+                    "still waiting for the device: %s",
+                    error,
+                )
+                reason = str(error)
                 self._close(device)
                 continue
             with self._lock:

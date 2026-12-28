@@ -127,6 +127,8 @@ class EmulatedDevice:
         self.release_fault: UsbFault | None = UsbFault.IO  # last write of an upload
         self.failed_boots = 0  # number of uploads whose firmware does not start
         self.corrupt_writes = 0  # number of firmware writes that arrive with a flipped bit
+        self.large_writes_broken = False  # writes of more than one USB packet arrive damaged
+        self.memory_reads = ""  # "wrong": reading the RAM gives zeros; "stall": it is refused
         self.stuck = False  # accepts all requests, but delivers no samples
         self.eeprom_read_broken = False  # reads return zeros without an error, as the firmware does
         self.eeprom_write_protected = False
@@ -334,6 +336,11 @@ class EmulatedDevice:
             self.check_connection(generation)
             self._injected_fault(request)
             if request == Request.MEMORY:
+                if self.memory_reads == "stall":
+                    raise usb_error(UsbFault.STALL, "read the RAM")
+                if self.memory_reads == "wrong":
+                    return bytes(length)
+                value &= ~1  # the chip ignores the lowest bit when its RAM is read
                 return bytes(self._ram[value : value + length])
             if self.state is FirmwareState.NONE:
                 raise usb_error(UsbFault.STALL, f"read request 0x{request:02X}")
@@ -357,8 +364,8 @@ class EmulatedDevice:
             return  # the running CPU would crash sooner or later; the image check fails here
         if address + len(data) > len(self._ram):
             raise usb_error(UsbFault.STALL, "write outside the RAM")
-        if self.corrupt_writes:
-            self.corrupt_writes -= 1
+        if self.corrupt_writes or (self.large_writes_broken and len(data) > 64):
+            self.corrupt_writes = max(0, self.corrupt_writes - 1)
             data = bytes([data[0] ^ 0x10]) + data[1:]
         self._ram[address : address + len(data)] = data
 
@@ -572,7 +579,8 @@ class EmulatedBus(UsbBackend):
         entries = []
         for device in self.devices:
             with device.lock:
-                if device.present and device.usb_id in ids:
+                hidden = self.hides_driverless and device._open_fault() is UsbFault.NO_DRIVER
+                if device.present and not hidden and device.usb_id in ids:
                     entries.append(device.entry())
         return entries
 

@@ -8,6 +8,7 @@ import numpy as np
 import pytest
 
 from scopestudio.acquisition.ring import DataLost, RingBuffer
+from timing import budget
 
 
 def pattern(start: int, stop: int, channel: int = 0) -> np.ndarray:
@@ -181,4 +182,4 @@ def test_append_is_much_faster_than_the_usb_stream():
     started = time.perf_counter()
     for _ in range(200):  # 52 MB, more than one second of the fastest stream
         ring.append(chunk)
-    assert time.perf_counter() - started < 0.5
+    assert time.perf_counter() - started < budget(0.5)

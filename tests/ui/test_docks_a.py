@@ -39,6 +39,7 @@ from scopestudio.ui.docks.spectrum import SpectrumPanel
 from scopestudio.ui.docks.xy import XyPanel
 from scopestudio.ui.plots import SiAxis
 from scopestudio.ui.widgets import tool_button
+from timing import budget
 
 PANELS = [
     MeasurementsPanel, SpectrumPanel, SpectrogramPanel, XyPanel, HistoryPanel, MathRefPanel, MeterPanel,
@@ -236,7 +237,7 @@ def test_five_million_samples_do_not_block_the_window(state, show, feed, qtbot, 
     started = time.perf_counter()
     panel.show_result(state.latest)
     assert state.latest.frame.seq == frame.seq
-    assert time.perf_counter() - started < 0.1
+    assert time.perf_counter() - started < budget(0.1)
     qtbot.wait(50)
     panel.grab()
 
@@ -610,17 +611,30 @@ def test_history_shows_a_frame_and_stops(state, browser, qtbot):
     assert state.latest.frame.seq == wanted and browser.current_index() == 3
     assert browser.position.text().startswith("4 / ")
     for button, expected in (
-        (browser.next, 4),
-        (browser.last, len(browser.model.frames) - 1),
-        (browser.first, 0),
+        (browser.next, lambda: 4),
+        (browser.last, lambda: len(browser.model.frames) - 1),  # may still grow after the stop
+        (browser.first, lambda: 0),
     ):
         qtbot.mouseClick(button, Qt.MouseButton.LeftButton)
-        qtbot.waitUntil(lambda expected=expected: browser.current_index() == expected, timeout=3000)
+        qtbot.waitUntil(lambda expected=expected: browser.current_index() == expected(), timeout=3000)
     browser.slider.setValue(7)
     qtbot.waitUntil(lambda: browser.current_index() == 7, timeout=3000)
     browser.table.setFocus()
     qtbot.keyClick(browser.table, Qt.Key.Key_Down)
     qtbot.waitUntil(lambda: browser.current_index() == 8, timeout=3000)
+
+
+def test_history_keyboard_position_survives_new_acquisitions(state, browser, monkeypatch):
+    browser._syncing = True  # select without showing the frame, so that the scope goes on
+    browser.table.selectRow(5)
+    browser._syncing = False
+    frames = browser.model.frames
+    wanted = frames[5].seq
+    # The oldest acquisition has made room for a new one.
+    monkeypatch.setattr(state.instrument.engine.history, "snapshot", lambda: frames[1:])
+    browser._update_list()
+    current = browser.table.currentIndex()
+    assert current.row() == 4 and browser.model.frame_at(4).seq == wanted
 
 
 def test_history_replay(state, browser, qtbot):

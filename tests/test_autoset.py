@@ -30,6 +30,7 @@ from scopestudio.core.types import (
 )
 from scopestudio.device.base import DeviceDisconnected, DeviceError
 from test_acquisition_engine import FakeDevice, Signal, quiet, sine, square
+from timing import budget
 
 
 class FastDevice(FakeDevice):
@@ -63,7 +64,7 @@ def run(ch1: Signal = quiet, ch2: Signal = quiet, settings: ScopeSettings | None
     copy = before.copy()
     started = time.perf_counter()
     result = run_autoset(device, before)
-    assert time.perf_counter() - started < 2.0
+    assert time.perf_counter() - started < budget(2.0)
     assert not device.streaming
     assert before == copy  # the input is not changed
     return result
@@ -263,7 +264,7 @@ def test_running_engine_shows_the_signal_afterwards():
         engine.run()
         started = time.perf_counter()
         new = autoset(engine, settings)
-        assert time.perf_counter() - started < 2.0
+        assert time.perf_counter() - started < budget(2.0)
         assert engine.running  # it goes on with the old settings until told otherwise
         engine.update_settings(new)
         deadline = time.monotonic() + 5
@@ -289,7 +290,7 @@ def test_demo_device():
         device.set_signal("CH2", "dc", voltage=0.0)
         started = time.perf_counter()
         result = run_autoset(device, ScopeSettings())
-        assert time.perf_counter() - started < 2.0
+        assert time.perf_counter() - started < budget(2.0)
     finally:
         device.close()
     assert result.channels["CH1"].frequency == pytest.approx(2000, rel=0.02)

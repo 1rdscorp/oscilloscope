@@ -41,6 +41,7 @@ from scopestudio.ui.docks.mask import MaskPanel
 from scopestudio.ui.docks.power import PowerPanel
 from scopestudio.ui.docks.recorder import AlarmRule, RecorderPanel, clock_text
 from scopestudio.ui.widgets import compact
+from timing import budget
 
 PANELS = (DecoderPanel, MaskPanel, PowerPanel, JitterPanel, BodePanel, RecorderPanel, GeneratorPanel)
 WAIT = 10_000  # ms; generous, because the tests share the processor with others
@@ -210,7 +211,7 @@ def test_panels_handle_five_million_samples(state, show, qtbot):
     assert jitter.facts.text("frequency") == "200.00 Hz"
     started = time.perf_counter()
     panel._show_waveform()
-    assert time.perf_counter() - started < 0.1
+    assert time.perf_counter() - started < budget(0.1)
 
 
 # --------------------------------------------------------------------------------------
@@ -461,7 +462,7 @@ def test_a_hundred_thousand_events(state, show, qtbot):
     for row in range(0, 100_000, 5000):
         panel.table.verticalScrollBar().setValue(row)
         panel.table.viewport().repaint()
-    assert (time.perf_counter() - started) / 20 < 0.05
+    assert (time.perf_counter() - started) / 20 < budget(0.05)
     panel.table.selectRow(7)
     qtbot.keyClick(panel.table, Qt.Key.Key_C, Qt.KeyboardModifier.ControlModifier)
     assert QApplication.clipboard().text().splitlines()[1].split("\t")[2] == "H"

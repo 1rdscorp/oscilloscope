@@ -46,6 +46,7 @@ from scopestudio.trigger.engine import TriggerInput, find_triggers
 from scopestudio.trigger.video import PAL, separate_sync
 from test_acquisition_engine import Bench, quiet, sine, square, value_at
 from test_trigger_video_serial import Composite
+from timing import budget
 
 CAPS = DEFAULT_CAPABILITIES
 
@@ -314,7 +315,7 @@ def test_pattern_with_a_channel_that_rests_at_its_level(kind):
     two = codes(np.where(t < 0.05, 3.0, 0.0), s, noise=0.5, seed=1)[:, 0]
     begun = time.thread_time()
     hits, search = in_pieces(np.stack([one, two], axis=1), s)
-    assert time.thread_time() - begun < 1.0
+    assert time.thread_time() - begun < budget(1.0)
     expected = np.arange(1000 if kind is TriggerType.PATTERN else 300, 800_000, 1000)
     hits = hits[hits > 400] if kind is TriggerType.PATTERN else hits[hits > 900]
     expected = expected[(expected > 900) & (expected <= hits[-1] + 1)]

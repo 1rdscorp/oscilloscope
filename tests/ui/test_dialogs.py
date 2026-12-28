@@ -59,6 +59,7 @@ from scopestudio.ui.dialogs.report import ReportDialog
 from scopestudio.ui.dialogs.welcome import WelcomeDialog
 from scopestudio.ui.files import folder
 from scopestudio.ui.state import AppState
+from timing import budget
 
 LEFT = Qt.MouseButton.LeftButton
 
@@ -769,7 +770,7 @@ def test_probe_assistant_follows_the_trimmer_and_restores_everything(state, show
     started = time.perf_counter()
     for _ in range(20):
         dialog._show_result(state.latest)
-    assert (time.perf_counter() - started) / 20 < 0.02
+    assert (time.perf_counter() - started) / 20 < budget(0.02)
     dialog.reject()
     assert state.settings == before and device.signal("CH1").key == "i2c"
 
@@ -940,7 +941,7 @@ def test_a_huge_record_shows_progress_and_can_be_cancelled(bare, show, qtbot, tm
     started = time.perf_counter()
     dialog = ExportDialog(bare)
     show(dialog)
-    assert time.perf_counter() - started < 1.0
+    assert time.perf_counter() - started < budget(1.0)
     qtbot.waitUntil(lambda: "5,000,000 samples" in dialog.summary.text(), timeout=5000)
     assert "MB" in dialog.summary.text()
     dialog.copy()

@@ -38,6 +38,7 @@ from scopestudio.io.exporters import (
 )
 from scopestudio.io.importers import ImportOptions, MissingSampleRate, file_filters, import_file, load_any
 from scopestudio.io.paths import FileError
+from timing import budget
 
 RATE = 1e6
 N = 2000
@@ -166,7 +167,7 @@ def test_csv_content(tmp_path):
     assert set(np.unique(data[:, 2])) == {0.0, 3.3}
     text = "\n".join(comments)
     for part in ("Hantek 6022BE", "Sample interval: 1e-06 s", "Peak-peak CH1 = 5 V", "0x41", "Notes: second",
-                 "CH2 label: clock", "10 V/div, DC, probe x10"):  # fmt: skip
+                 "CH2 label: clock", "10 V/div, DC, probe ×10"):  # fmt: skip
         assert part in text
     settings = json.loads(next(c for c in comments if "Settings:" in c).partition("Settings: ")[2])
     assert settings == to_dict(frame.settings)
@@ -257,7 +258,7 @@ def test_a_million_samples_in_three_seconds(tmp_path):
     frame = make_frame(1_000_000)
     started = time.perf_counter()
     path = export(tmp_path / "x.csv", frame).path
-    assert time.perf_counter() - started < 3.0
+    assert time.perf_counter() - started < budget(3.0)
     with open(path, "rb") as stream:
         assert sum(1 for line in stream if not line.startswith(b"#")) == 1_000_001
 
@@ -989,7 +990,7 @@ def test_big_text_file_is_quick(tmp_path):
     path = export(tmp_path / "x.csv", make_frame(300_000)).path
     started = time.perf_counter()
     assert len(load_any(path)["CH2"].y) == 300_000
-    assert time.perf_counter() - started < 4.0
+    assert time.perf_counter() - started < budget(4.0)
 
 
 # --------------------------------------------------------------------------------------

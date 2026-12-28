@@ -28,6 +28,7 @@ from scopestudio.trigger.engine import (
     level_50_percent,
     schmitt,
 )
+from timing import budget
 
 
 def scalar_schmitt(y, level, hyst):
@@ -217,8 +218,8 @@ def test_schmitt_is_fast():
         return min(times)
 
     # Targets are 15 ms and 200 ms; the margin is for busy test machines.
-    assert best(y[:1_000_000]) < 0.060
-    assert best(y) < 0.6
+    assert best(y[:1_000_000]) < budget(0.060)
+    assert best(y) < budget(0.6)
 
 
 # ---------------------------------------------------------------------------- coupling

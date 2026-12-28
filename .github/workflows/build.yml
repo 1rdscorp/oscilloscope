@@ -43,6 +43,53 @@ jobs:
         env:
           QT_QPA_PLATFORM: offscreen
 
+  driver:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, windows-2022] # the older image has the WDK for the binding test
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v7
+      - name: Install the driver package twice, as an update does
+        shell: powershell
+        run: |
+          $script = 'packaging\windows\driver\scope-driver.ps1'
+          foreach ($round in 1, 2) {
+            powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $script -Action Install
+            if ($LASTEXITCODE -ne 0) { throw "install, round ${round}: exit code $LASTEXITCODE" }
+          }
+          $s = powershell -NoProfile -ExecutionPolicy Bypass -File $script -Action Status | ConvertFrom-Json
+          $s | ConvertTo-Json -Depth 4
+          if (@($s.OurPackages).Count -ne 1) { throw 'expected exactly one driver package' }
+          if (Get-ChildItem Cert:\LocalMachine\My | Where-Object Subject -like '*Scope Studio 6022*') { throw 'private key left behind' }
+          if (@(Get-ChildItem Cert:\LocalMachine\Root | Where-Object Subject -like '*Scope Studio 6022*').Count -ne 1) { throw 'expected exactly one certificate' }
+      - name: Windows selects the package for every USB identity
+        if: matrix.os == 'windows-2022'
+        shell: pwsh
+        run: |
+          $dg = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\Tools\*\x64\devgen.exe" | Select-Object -Last 1
+          $ids = 'VID_04B4&PID_6022', 'VID_04B5&PID_6022', 'VID_04B4&PID_602A', 'VID_04B5&PID_602A', 'VID_04B4&PID_2020'
+          foreach ($id in $ids) { & $dg.FullName /add /hardwareid "USB\$id" }
+          Start-Sleep 12
+          $bound = 0
+          foreach ($x in @(Get-PnpDevice | Where-Object InstanceId -like '*DEVGEN*')) {
+            $service = (Get-PnpDeviceProperty -InstanceId $x.InstanceId -KeyName DEVPKEY_Device_Service).Data
+            "$($x.InstanceId) '$($x.FriendlyName)' service=$service"
+            if ($service -eq 'WinUSB') { $bound++ }
+          }
+          if ($bound -ne $ids.Count) { throw "expected $($ids.Count) devices on WinUSB, found $bound" }
+      - name: Remove it
+        shell: powershell
+        run: |
+          powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File packaging\windows\driver\scope-driver.ps1 -Action Uninstall
+          if ($LASTEXITCODE -notin 0, 3010) { throw "uninstall: exit code $LASTEXITCODE" }
+          foreach ($store in 'Root', 'TrustedPublisher', 'My', 'CA') {
+            if (Get-ChildItem Cert:\LocalMachine\$store | Where-Object Subject -like '*Scope Studio 6022*') { throw "certificate left in $store" }
+          }
+          if (Select-String -Path C:\Windows\INF\oem*.inf -SimpleMatch 'scopestudio6022.cat' -List) { throw 'driver package left' }
+
   package:
     runs-on: windows-latest
     timeout-minutes: 40
@@ -76,7 +123,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest, windows-2022] # the older image has the WDK for the binding test
+        os: [windows-latest, windows-2022]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 20
     env:
@@ -92,6 +139,7 @@ jobs:
           $setup = (Get-Item in\*-setup.exe).FullName
           $p = Start-Process $setup -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART','/SP-',"/LOG=$PWD\setup.log" -Wait -PassThru
           if ($p.ExitCode) { Get-Content setup.log -Tail 80; throw "setup exit code $($p.ExitCode)" }
+          Select-String -Path setup.log -Pattern 'Driver step' | ForEach-Object Line
           Get-Content "$env:APPDIR\driver\driver-setup.log"
       - name: Driver package is installed and no private key is left
         shell: pwsh
@@ -100,21 +148,6 @@ jobs:
           $s | ConvertTo-Json -Depth 4
           if (@($s.OurPackages).Count -ne 1) { throw 'driver package missing' }
           if (Get-ChildItem Cert:\LocalMachine\My | Where-Object Subject -like '*Scope Studio 6022*') { throw 'private key left behind' }
-      - name: Windows selects the package for both USB identities
-        if: matrix.os == 'windows-2022'
-        shell: pwsh
-        run: |
-          $dg = Get-ChildItem "${env:ProgramFiles(x86)}\Windows Kits\10\Tools\*\x64\devgen.exe" | Select-Object -Last 1
-          foreach ($hw in 'USB\VID_04B4&PID_6022','USB\VID_04B5&PID_6022') { & $dg.FullName /add /hardwareid $hw }
-          Start-Sleep 12
-          $d = @(Get-PnpDevice | Where-Object InstanceId -like '*DEVGEN*')
-          $bound = 0
-          foreach ($x in $d) {
-            $svc = (Get-PnpDeviceProperty -InstanceId $x.InstanceId -KeyName DEVPKEY_Device_Service).Data
-            "$($x.InstanceId) '$($x.FriendlyName)' service=$svc"
-            if ($svc -eq 'WinUSB') { $bound++ }
-          }
-          if ($bound -ne 2) { throw "expected 2 devices on WinUSB, found $bound" }
       - name: Self-test of the installed program
         shell: pwsh
         run: |
@@ -134,19 +167,22 @@ jobs:
           }
           if (Select-String -Path C:\Windows\INF\oem*.inf -SimpleMatch 'scopestudio6022.cat' -List) { throw 'driver package left' }
       - if: always()
+        shell: pwsh
+        run: Copy-Item C:\Windows\INF\setupapi.dev.log . -ErrorAction SilentlyContinue
+      - if: always()
         uses: actions/upload-artifact@v7
         with:
           name: logs-${{ matrix.os }}
           path: |
             setup.log
+            setupapi.dev.log
             self-test.json
             self-test*.png
-            C:/Windows/INF/setupapi.dev.log
           if-no-files-found: ignore
 
   release:
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [test, package, install-test]
+    needs: [test, driver, package, install-test]
     runs-on: ubuntu-latest
     permissions:
       contents: write

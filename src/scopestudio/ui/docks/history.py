@@ -752,14 +752,14 @@ class HistoryPanel(Panel):
 
     def _update_list(self) -> None:
         frames = self.state.instrument.engine.history.snapshot()
-        selected = {frame.seq for frame in self.selected_frames()}
+        selected, here = self._selection()
         bar = self.table.verticalScrollBar()
         position, at_end = bar.value(), bar.value() >= bar.maximum()
         self._syncing = True
         changed = self.model.set_frames(frames)
         if changed:
             self.slider.setRange(0, max(0, len(frames) - 1))
-            self._select(selected)
+            self._select(selected, here)
             if at_end:  # follow the newest ones unless the user has scrolled away
                 self.table.scrollToBottom()
             else:
@@ -785,13 +785,22 @@ class HistoryPanel(Panel):
         self.overlay.show_frame()
         self._show_position()
 
-    def _select(self, seqs: set[int]) -> None:
+    def _selection(self) -> tuple[set[int], int | None]:
+        """Selected acquisitions, and the one where the arrow keys go on from."""
+        current = self.table.currentIndex()
+        here = self.model.frame_at(current.row()).seq if current.isValid() else None
+        return {frame.seq for frame in self.selected_frames()}, here
+
+    def _select(self, seqs: set[int], here: int | None) -> None:
         """Restore a selection after the rows have moved."""
         model = self.table.selectionModel()
-        flags = model.SelectionFlag.Select | model.SelectionFlag.Rows
+        flags = model.SelectionFlag
         for row in range(self.model.rowCount()):
-            if self.model.frame_at(row).seq in seqs:
-                model.select(self.model.index(row, 0), flags)
+            seq = self.model.frame_at(row).seq
+            if seq in seqs:
+                model.select(self.model.index(row, 0), flags.Select | flags.Rows)
+            if seq == here:
+                model.setCurrentIndex(self.model.index(row, 0), flags.NoUpdate)
 
     def selected_frames(self) -> list[T.Frame]:
         rows = sorted(index.row() for index in self.table.selectionModel().selectedRows())
@@ -935,10 +944,10 @@ class HistoryPanel(Panel):
         self.search.outcome.setText(f"The search failed: {error}")
 
     def _apply_search(self, found: dict[int, str]) -> None:
-        selected = {frame.seq for frame in self.selected_frames()}
+        selected, here = self._selection()
         self._syncing = True
         self.model.set_found(found, self.search.only.isChecked())
-        self._select(selected)
+        self._select(selected, here)
         self._syncing = False
         self._show_position()
 

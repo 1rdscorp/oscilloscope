@@ -21,6 +21,7 @@ from scopestudio.device.base import DeviceError
 from scopestudio.device.demo import DemoDevice
 from scopestudio.dsp.measurements import REGISTRY
 from scopestudio.instrument import Instrument
+from timing import budget
 
 ROOT = Path(__file__).parents[1]
 
@@ -399,7 +400,7 @@ def test_five_million_samples(session):
     show(session, y)
     begin = time.perf_counter()
     data = read_block(session.execute(":WAV:FORM WORD;DATA?"))
-    assert len(data) == 2 * len(y) and time.perf_counter() - begin < 3
+    assert len(data) == 2 * len(y) and time.perf_counter() - begin < budget(3)
     assert len(ask(session, ":WAV:FORM ASC;POIN 1000;DATA?").split(",")) == 1000
 
 

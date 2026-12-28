@@ -13,6 +13,7 @@ import pytest
 
 from scopestudio import selftest
 from scopestudio.selftest import CheckFailed, SelfTest
+from timing import budget
 
 SOURCE = Path(__file__).parents[1] / "src"
 
@@ -22,7 +23,7 @@ def test_headless_part_passes(tmp_path, capsys):
     home = os.environ["SCOPESTUDIO_HOME"]
     assert selftest.run(path, window=False) == 0, capsys.readouterr().out
     report = json.loads(path.read_text(encoding="utf-8"))
-    assert report["passed"] and not report["failures"] and report["seconds"] < 60
+    assert report["passed"] and not report["failures"] and report["seconds"] < budget(60)
     names = [check["name"] for check in report["checks"]]
     assert {"USB library", "Firmware files", "Export and import", "SCPI server", "PDF report"} <= set(names)
     assert sum(name.startswith("Decoder: ") for name in names) >= 20

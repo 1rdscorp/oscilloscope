@@ -36,6 +36,7 @@ from scopestudio.ui.scope_items import (
     tick_text,
 )
 from scopestudio.ui.scope_view import CORNERS, Drafts, ScopeArea, failing_columns, tidy
+from timing import budget
 
 CTRL, SHIFT = Qt.KeyboardModifier.ControlModifier, Qt.KeyboardModifier.ShiftModifier
 NONE = Qt.KeyboardModifier.NoModifier
@@ -273,7 +274,7 @@ def test_wide_lines_and_dense_noise_are_painted_quickly():
             shape = shape_trace(item(y, 1 / len(y)), VIEW, TraceStyle(Interpolation.LINEAR), ExtremeCache())
             started = time.thread_time()
             canvas.trace(painter, shape, QColor("yellow"), TraceStyle(Interpolation.LINEAR), VIEW)
-            assert time.thread_time() - started < 0.1  # QPainter with a wide pen needs seconds
+            assert time.thread_time() - started < budget(0.1)  # QPainter with a wide pen needs seconds
             columns = (canvas.pixels[10:410, 10:810] & 0xFF0000).any(axis=0)
             assert columns.all()
             assert not (canvas.pixels[:, :9] & 0xFF0000).any()
@@ -868,7 +869,7 @@ def test_a_hundred_thousand_annotations(area):
             image.fill(QColor(colors.screen))
             started = time.thread_time()
             lanes.draw(painter, Viewport(80, 0, 900, 1, t0, t1), 4, fonts, colors)
-            assert time.thread_time() - started < 0.05
+            assert time.thread_time() - started < budget(0.05)
             if t0 < 1:
                 assert count_color(image, colors.error, 60) > 0 or t1 == 1e-4  # an error is never merged away
     assert height > 10

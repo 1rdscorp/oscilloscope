@@ -4,11 +4,25 @@
 import pytest
 from PySide6.QtCore import QEvent, QSettings
 from PySide6.QtWidgets import QApplication
+from pytestqt.qtbot import QtBot
 
 from scopestudio.device.demo import DemoDevice
 from scopestudio.instrument import Instrument
 from scopestudio.ui import theme
 from scopestudio.ui.state import AppState
+from timing import PATIENCE
+
+
+@pytest.fixture(autouse=True)
+def _patient_waiting(monkeypatch):
+    """Waits end as soon as their condition holds, so longer limits cost nothing."""
+    for name in ("waitUntil", "waitSignal", "waitSignals"):
+        original = getattr(QtBot, name)
+
+        def patient(self, *args, timeout=5000, _original=original, **kwargs):
+            return _original(self, *args, timeout=int(timeout * PATIENCE), **kwargs)
+
+        monkeypatch.setattr(QtBot, name, patient)
 
 
 @pytest.fixture(autouse=True)

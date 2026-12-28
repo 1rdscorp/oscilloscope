@@ -21,12 +21,16 @@
 [CmdletBinding()]
 param(
     [ValidateSet('Install', 'Uninstall', 'Status')][string]$Action = 'Status',
-    [string]$InfPath = (Join-Path $PSScriptRoot 'scopestudio6022.inf'),
-    # Next to this script, i.e. below Program Files, where only administrators can write.
-    [string]$LogPath = (Join-Path $PSScriptRoot 'driver-setup.log')
+    [string]$InfPath = '',
+    [string]$LogPath = ''
 )
 $ErrorActionPreference = 'Stop'
 $ProgressPreference = 'SilentlyContinue'
+
+# Windows PowerShell 5.1 does not know $PSScriptRoot in the default values of parameters.
+if (-not $InfPath) { $InfPath = Join-Path $PSScriptRoot 'scopestudio6022.inf' }
+# Next to this script, i.e. below Program Files, where only administrators can write.
+if (-not $LogPath) { $LogPath = Join-Path $PSScriptRoot 'driver-setup.log' }
 
 $InfName   = 'scopestudio6022.inf'
 $CatName   = 'scopestudio6022.cat'

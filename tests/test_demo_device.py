@@ -17,6 +17,7 @@ from scopestudio.device import demo, protocol
 from scopestudio.device.base import COUNTS_PER_VOLT, RANGES, DeviceConfig, DeviceError
 from scopestudio.device.demo import SCENARIOS, DemoDevice
 from scopestudio.device.siggen import PAIRS, SIGNALS
+from timing import budget
 
 BOTH = ("CH1", "CH2")
 
@@ -209,7 +210,7 @@ def test_real_time_pace(rate: float, channels: tuple[str, ...]) -> None:
     device.start(recorder.on_data, recorder.on_error)
     assert recorder.full.wait(5)
     elapsed = time.monotonic() - began
-    assert 0.39 <= elapsed < 1.0  # never early; late only on a busy machine
+    assert 0.39 <= elapsed < budget(1.0)  # never early; late only on a busy machine
     assert device.throughput == 1.0
     assert sum(recorder.flags) == 1
     device.close()

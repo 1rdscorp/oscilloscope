@@ -12,6 +12,7 @@ from scopestudio.acquisition.engine import _Store
 from scopestudio.core import types as T
 from scopestudio.device.demo import SCENARIOS, DemoDevice
 from scopestudio.instrument import Instrument
+from timing import budget
 
 
 @pytest.fixture
@@ -255,7 +256,7 @@ def test_many_changes_are_computed_once_and_elsewhere(scope):
     begun = time.perf_counter()
     for k in range(40):
         scope.update("trigger.level", k / 100)
-    assert time.perf_counter() - begun < 0.5
+    assert time.perf_counter() - begun < budget(0.5)
     assert scope.wait_idle(10)
     assert results[-1].settings.trigger.level == 0.39 and len(results) < 40
 

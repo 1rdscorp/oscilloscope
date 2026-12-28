@@ -297,7 +297,8 @@ class _Stream:
         now = self._clock()
         chunk = bytes(data)
         with self._condition:
-            accepted = self._queued_bytes + len(chunk) <= _BACKLOG_LIMIT
+            # One transfer always fits, however large: a stream without any data would count as dead.
+            accepted = not self._queue or self._queued_bytes + len(chunk) <= _BACKLOG_LIMIT
             if accepted:
                 self._queue.append((chunk, short, self._gap))
                 self._gap = False

@@ -24,6 +24,7 @@ from scopestudio.io.importers import import_file, load_any
 from scopestudio.io.logger import AlarmEvent, Column, Limit, MeasurementLogger
 from scopestudio.io.paths import FileError
 from scopestudio.io.recorder import BUCKET, RecordingReader, StreamRecorder
+from timing import budget
 
 RATE = 1e6
 
@@ -960,7 +961,7 @@ def test_weeks_of_logging_use_little_time(tmp_path, world):
         logger.update({"a": i})
         logger.poll()
     logger.close()
-    assert time.perf_counter() - started < 5
+    assert time.perf_counter() - started < budget(5)
     assert logger.rows == 30_240
     assert 21 <= len(logger.files()) <= 23
     assert sum(len(rows_of(f)) - 1 for f in logger.files()) == 30_240

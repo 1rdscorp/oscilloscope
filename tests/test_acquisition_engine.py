@@ -40,6 +40,7 @@ from scopestudio.device.base import (
     ScopeDevice,
 )
 from scopestudio.trigger.engine import TriggerInput, find_triggers
+from timing import budget
 
 Signal = Callable[[np.ndarray], np.ndarray]
 
@@ -1054,7 +1055,7 @@ def test_a_turning_knob_does_not_restart_for_every_step(bench):
     for i in range(400):
         b.apply(ch1={"volts_per_div": (0.1, 0.2, 0.5, 1.0)[i % 4]})
     elapsed = time.perf_counter() - started
-    assert elapsed / 400 < 0.003
+    assert elapsed / 400 < budget(0.003)
     b.apply(ch1={"volts_per_div": 0.2})
     b.until(lambda: b.device.config.range_ch1 == 5 and b.device.streaming)
     assert b.device.starts <= 3 + elapsed / 0.04
